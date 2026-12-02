@@ -1,56 +1,61 @@
-import json
+import asyncio
+import argparse
 
-from agent_harness.models.ollama import OllamaClient
+import httpx
+
+from agent_harness.config import Settings
+from agent_harness.models.base import ModelProvider
+from agent_harness.models.ollama import OllamaProvider
+from agent_harness.runtime.agent import Agent
+
+
+async def run(task: str) -> None:
+
+    settings = Settings()
+    timeout = httpx.Timeout(
+        connect=settings.connect_timeout,
+        read=settings.read_timeout,
+        write=settings.write_timeout,
+        pool=settings.pool_timeout,
+    )
+
+    limits = httpx.Limits(
+        max_connections=settings.max_connections,
+        max_keepalive_connections=min(10, settings.max_connections),
+        keepalive_expiry=30.0,
+    )
+
+    async with httpx.AsyncClient(
+        base_url=settings.ollama_base_url,
+        timeout=timeout,
+        limits=limits,
+    ) as client:
+        provider: ModelProvider = OllamaProvider(
+            client=client,
+            model=settings.model_name,
+        )
+
+        agent = Agent(provider=provider)
+
+        response = await agent.run(task)
+
+        print(response.message.content)
+
+        print("\n--- Inference metadata ---")
+        print(response.model_dump_json(indent=2))
 
 
 def main() -> None:
-    model = OllamaClient(model="qwen3:4b")
-
-    response = model.generate(
-        "Explain how distributed caching works in detail."
+    parser = argparse.ArgumentParser(description="AI Agent Harness")
+    parser.add_argument(
+        "task",
+        nargs="?",
+        default="Explain dependency injection.",
     )
 
-    # Input processing metrics
-    input_tokens = response.get("prompt_eval_count", 0)
-    prefill_seconds = (
-        response.get("prompt_eval_duration", 0) / 1e9
-    )
+    args = parser.parse_args()
 
-    # Output generation metrics
-    output_tokens = response.get("eval_count", 0)
-    generation_seconds = (
-        response.get("eval_duration", 0) / 1e9
-    )
-
-    prefill_speed = (
-        input_tokens / prefill_seconds
-        if prefill_seconds > 0 else 0
-    )
-
-    generation_speed = (
-        output_tokens / generation_seconds
-        if generation_seconds > 0 else 0
-    )
-
-    print(response["message"]["content"])
-
-    print("\n--- Inference Metrics ---")
-    print(f"Input tokens: {input_tokens}")
-    print(f"Output tokens: {output_tokens}")
-    print(f"Prefill time: {prefill_seconds:.2f}s")
-    print(f"Generation time: {generation_seconds:.2f}s")
-    print(f"Prefill speed: {prefill_speed:.2f} tok/s")
-    print(f"Generation speed: {generation_speed:.2f} tok/s")
-
-
-
-
-
-
-
-
-
-
+    asyncio.run(run(args.task))
 
 
 if __name__ == "__main__":
