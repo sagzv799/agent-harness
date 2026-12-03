@@ -15,7 +15,7 @@ class Schema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ToolCall(Schema):
+class ToolCall(BaseModel):
     id: str
     name: str
     arguments: dict[str, Any]
@@ -27,10 +27,13 @@ class ToolDefinition(Schema):
     parameters: dict[str, Any]
 
 
-class Message(Schema):
+class Message(BaseModel):
     role: Role
     content: str = ""
+    thinking: str | None = None
+
     tool_calls: list[ToolCall] = Field(default_factory=list)
+
     tool_call_id: str | None = None
     tool_name: str | None = None
 

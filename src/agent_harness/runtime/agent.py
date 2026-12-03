@@ -1,5 +1,4 @@
 from agent_harness.models.base import ModelProvider
-
 from agent_harness.models.schemas import (
     Message,
     ModelRequest,
@@ -24,7 +23,7 @@ class Agent:
             messages=[
                 Message(
                     role=Role.SYSTEM,
-                    content=("You are a helpful software engineering assistant."),
+                    content="You are a helpful software engineering assistant.",
                 ),
                 Message(
                     role=Role.USER,

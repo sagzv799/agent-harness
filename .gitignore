@@ -13,3 +13,7 @@ wheels/
 # IDE / OS
 .idea/
 .DS_Store
+
+# Test coverage
+.coverage
+htmlcov/

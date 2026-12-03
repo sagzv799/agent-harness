@@ -1,4 +1,5 @@
 import json
+
 import httpx
 import pytest
 
@@ -8,9 +9,7 @@ from agent_harness.models.errors import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
-
 from agent_harness.models.ollama import OllamaProvider
-
 from agent_harness.models.schemas import (
     Message,
     ModelRequest,

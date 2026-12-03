@@ -12,7 +12,6 @@ from agent_harness.models.errors import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
-
 from agent_harness.models.schemas import (
     InferenceMetrics,
     Message,
@@ -25,34 +24,46 @@ from agent_harness.models.schemas import (
 
 
 class OllamaFunction(BaseModel):
+    index: int | None = None
     name: str
     arguments: dict[str, Any]
 
 
 class OllamaToolCall(BaseModel):
+    id: str | None = None
     function: OllamaFunction
 
 
 class OllamaMessage(BaseModel):
     role: Literal["assistant"]
     content: str = ""
+    thinking: str | None = None
+
     tool_calls: list[OllamaToolCall] = Field(default_factory=list)
 
 
 class OllamaResponse(BaseModel):
     model: str
-    message: OllamaMessage
-    done: bool
+    created_at: str | None = None
 
+    message: OllamaMessage
+
+    done: bool
     done_reason: str | None = None
 
-    prompt_eval_count: int | None = Field(default=None, ge=0)
-    eval_count: int | None = Field(default=None, ge=0)
+    total_duration: int = 0
+    load_duration: int = 0
 
-    prompt_eval_duration: int | None = Field(default=None, ge=0)
-    eval_duration: int | None = Field(default=None, ge=0)
-    total_duration: int | None = Field(default=None, ge=0)
-    load_duration: int | None = Field(default=None, ge=0)
+    prompt_eval_count: int = 0
+    prompt_eval_cached_count: int = 0
+    prompt_eval_duration: int = 0
+
+    eval_count: int = 0
+    eval_duration: int = 0
+
+
+def _ns_to_seconds(value: int) -> float:
+    return value / 1_000_000_000
 
 
 class OllamaProvider:
@@ -60,9 +71,12 @@ class OllamaProvider:
         self,
         client: httpx.AsyncClient,
         model: str,
+        think: bool | None = None,
     ) -> None:
+
         self._client = client
         self._model = model
+        self._think = think
 
     async def generate(
         self,
@@ -80,34 +94,34 @@ class OllamaProvider:
             response.raise_for_status()
 
         except httpx.TimeoutException as exc:
-            raise ModelTimeoutError("Ollama request timed out") from exc
-
-        except httpx.RequestError as exc:
-            raise ModelConnectionError("Ollama communication failed") from exc
+            raise ModelTimeoutError("Ollama inference timed out.") from exc
 
         except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
+            status_code = exc.response.status_code
 
-            if status == 429:
-                raise ModelRateLimitError("Ollama rate limit exceeded") from exc
+            if status_code == 429:
+                raise ModelRateLimitError("Ollama rate limit exceeded.") from exc
 
-            if status >= 500:
+            if status_code >= 500:
                 raise ModelUnavailableError(
-                    f"Ollama unavailable: HTTP {status}"
+                    f"Ollama server error: {status_code}"
                 ) from exc
 
-            raise ModelRequestError(f"Ollama rejected request: HTTP {status}") from exc
+            raise ModelRequestError(f"Ollama rejected request: {status_code}") from exc
+
+        except httpx.RequestError as exc:
+            raise ModelConnectionError("Could not communicate with Ollama.") from exc
 
         try:
             raw = OllamaResponse.model_validate(response.json())
 
-            if not raw.done:
-                raise ModelResponseError("Incomplete non-streaming response")
-
-            return self._normalize_response(raw)
-
         except (ValidationError, ValueError) as exc:
-            raise ModelResponseError("Invalid Ollama response") from exc
+            raise ModelResponseError("Invalid response received from Ollama.") from exc
+
+        if not raw.done:
+            raise ModelResponseError("Received an incomplete inference response.")
+
+        return self._normalize_response(raw)
 
     def _build_payload(
         self,
@@ -126,6 +140,9 @@ class OllamaProvider:
             },
         }
 
+        if self._think is not None:
+            payload["think"] = self._think
+
         if request.tools:
             payload["tools"] = [
                 {
@@ -141,8 +158,8 @@ class OllamaProvider:
 
         return payload
 
-    @staticmethod
     def _serialize_message(
+        self,
         message: Message,
     ) -> dict[str, Any]:
 
@@ -151,18 +168,23 @@ class OllamaProvider:
             "content": message.content,
         }
 
+        if message.thinking is not None:
+            result["thinking"] = message.thinking
+
         if message.tool_calls:
             result["tool_calls"] = [
                 {
+                    "id": call.id,
                     "function": {
+                        "index": index,
                         "name": call.name,
                         "arguments": call.arguments,
-                    }
+                    },
                 }
-                for call in message.tool_calls
+                for index, call in enumerate(message.tool_calls)
             ]
 
-        if message.tool_name is not None:
+        if message.role == Role.TOOL and message.tool_name is not None:
             result["tool_name"] = message.tool_name
 
         return result
@@ -172,45 +194,41 @@ class OllamaProvider:
         raw: OllamaResponse,
     ) -> ModelResponse:
 
-        usage = None
-
-        if raw.prompt_eval_count is not None and raw.eval_count is not None:
-            usage = TokenUsage(
-                input_tokens=raw.prompt_eval_count,
-                output_tokens=raw.eval_count,
+        tool_calls = [
+            ToolCall(
+                id=call.id or str(uuid4()),
+                name=call.function.name,
+                arguments=call.function.arguments,
             )
+            for call in raw.message.tool_calls
+        ]
+
+        message = Message(
+            role=Role.ASSISTANT,
+            content=raw.message.content,
+            thinking=raw.message.thinking,
+            tool_calls=tool_calls,
+        )
+
+        usage = TokenUsage(
+            input_tokens=raw.prompt_eval_count,
+            output_tokens=raw.eval_count,
+        )
+
+        metrics = InferenceMetrics(
+            prefill_seconds=_ns_to_seconds(raw.prompt_eval_duration),
+            generation_seconds=_ns_to_seconds(raw.eval_duration),
+            total_seconds=_ns_to_seconds(raw.total_duration),
+            load_seconds=_ns_to_seconds(raw.load_duration),
+        )
+
+        finish_reason = "tool_calls" if tool_calls else raw.done_reason
 
         return ModelResponse(
             provider="ollama",
             model=raw.model,
-            message=Message(
-                role=Role.ASSISTANT,
-                content=raw.message.content,
-                tool_calls=[
-                    ToolCall(
-                        id=str(uuid4()),
-                        name=call.function.name,
-                        arguments=call.function.arguments,
-                    )
-                    for call in raw.message.tool_calls
-                ],
-            ),
+            message=message,
             usage=usage,
-            metrics=InferenceMetrics(
-                prefill_seconds=self._seconds(raw.prompt_eval_duration),
-                generation_seconds=self._seconds(raw.eval_duration),
-                total_seconds=self._seconds(raw.total_duration),
-                load_seconds=self._seconds(raw.load_duration),
-            ),
-            finish_reason=raw.done_reason,
+            metrics=metrics,
+            finish_reason=finish_reason,
         )
-
-    @staticmethod
-    def _seconds(
-        nanoseconds: int | None,
-    ) -> float | None:
-
-        if nanoseconds is None:
-            return None
-
-        return nanoseconds / 1_000_000_000
