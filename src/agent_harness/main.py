@@ -1,12 +1,19 @@
 import argparse
 import asyncio
+import logging
 
 import httpx
 
 from agent_harness.config import Settings
 from agent_harness.models.base import ModelProvider
 from agent_harness.models.ollama import OllamaProvider
-from agent_harness.runtime.tool_demo import ToolCallingDemo
+from agent_harness.runtime.agent import AgentRuntime
+from agent_harness.runtime.events import (
+    LoggingEventSink,
+)
+from agent_harness.runtime.schemas import (
+    ExecutionBudget,
+)
 from agent_harness.tools.calculator import (
     register_calculator_tools,
 )
@@ -17,9 +24,22 @@ from agent_harness.tools.inventory import (
 from agent_harness.tools.registry import ToolRegistry
 
 
-async def run(task: str) -> None:
+async def run(
+    task: str,
+    think: bool,
+    max_iterations: int,
+    max_tokens: int,
+    max_seconds: float,
+) -> None:
 
     settings = Settings()
+
+    registry = ToolRegistry()
+
+    register_calculator_tools(registry)
+    register_inventory_tools(registry)
+
+    executor = ToolExecutor(registry)
 
     timeout = httpx.Timeout(
         connect=settings.connect_timeout,
@@ -36,13 +56,6 @@ async def run(task: str) -> None:
         ),
     )
 
-    registry = ToolRegistry()
-
-    register_calculator_tools(registry)
-    register_inventory_tools(registry)
-
-    executor = ToolExecutor(registry)
-
     async with httpx.AsyncClient(
         base_url=settings.ollama_base_url,
         timeout=timeout,
@@ -51,15 +64,26 @@ async def run(task: str) -> None:
         provider: ModelProvider = OllamaProvider(
             client=client,
             model=settings.model_name,
+            think=think,
         )
 
-        agent = ToolCallingDemo(
+        runtime = AgentRuntime(
             provider=provider,
             registry=registry,
             executor=executor,
+            event_sink=LoggingEventSink(),
         )
 
-        response = await agent.run(
+        budget = ExecutionBudget(
+            max_iterations=max_iterations,
+            max_tool_calls=20,
+            max_total_tokens=max_tokens,
+            max_duration_seconds=max_seconds,
+            max_repeated_tool_calls=3,
+            max_consecutive_tool_failures=3,
+        )
+
+        result = await runtime.run(
             task=task,
             user_id="local-developer",
             permissions=frozenset(
@@ -67,33 +91,73 @@ async def run(task: str) -> None:
                     "inventory:read",
                 }
             ),
+            budget=budget,
         )
 
-        if response.message.tool_calls:
-            print(
-                "\nThe model requested additional tools."
-                "\nThe demo stops after two inference "
-                "requests."
-            )
+        print("\n--- Agent Run Result ---")
 
-        else:
-            print("\nFinal answer:")
-            print(response.message.content)
+        print(result.model_dump_json(indent=2))
 
 
 def main() -> None:
 
-    parser = argparse.ArgumentParser()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(message)s",
+    )
+
+    parser = argparse.ArgumentParser(description="Autonomous agent harness")
 
     parser.add_argument(
         "task",
         nargs="?",
-        default=("Use the multiply tool to calculate 347 times 829."),
+        default=(
+            "Get the inventory of LAPTOP-001 "
+            "and MONITOR-001. Multiply the laptop "
+            "quantity by 12, then divide by the "
+            "monitor quantity. Use tools."
+        ),
+    )
+
+    parser.add_argument(
+        "--think",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=10,
+    )
+
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=20_000,
+    )
+
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=180.0,
     )
 
     args = parser.parse_args()
 
-    asyncio.run(run(args.task))
+    try:
+        asyncio.run(
+            run(
+                task=args.task,
+                think=args.think,
+                max_iterations=args.max_iterations,
+                max_tokens=args.max_tokens,
+                max_seconds=args.max_seconds,
+            )
+        )
+
+    except KeyboardInterrupt:
+        print("\nAgent execution interrupted.")
 
 
 if __name__ == "__main__":

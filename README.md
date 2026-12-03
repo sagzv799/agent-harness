@@ -1,27 +1,32 @@
 # agent-harness
 
-A small, typed Python harness for running LLM agents that call tools, against
-pluggable model providers. It ships with an [Ollama](https://ollama.com)
-provider for running local models, a tool registry and a sandboxed tool
-executor, and a few example tools (calculator and inventory lookup).
+A small, typed Python harness for running autonomous LLM agents that call
+tools, against pluggable model providers. It ships with an
+[Ollama](https://ollama.com) provider for running local models, an agent
+runtime with a state machine, budgets and execution events, a tool registry
+and a sandboxed tool executor, and a few example tools (calculator and
+inventory lookup).
 
 ## Highlights
 
-- **Pluggable model providers.** Agents depend on a `ModelProvider` protocol,
-  not on Ollama. Providers are passed in through the constructor (dependency
-  injection), so you can swap backends or use a fake in tests.
-- **Tool calling.** Tools are registered once with a typed argument model, a
-  description, an optional permission and a timeout. The model sees their
-  JSON schemas, and the harness runs whatever calls the model makes.
+- **Agent loop with guardrails.** `AgentRuntime` alternates between the model
+  and tools until the model gives a final answer, or a budget stops it:
+  iterations, tool calls, tokens, wall-clock time, repeated identical tool
+  calls and consecutive tool failures are all capped.
+- **Explicit state machine.** Every run moves through well-defined states, and
+  illegal transitions raise instead of silently corrupting a run.
+- **Execution events.** Each state change, model call and tool call is
+  published as a structured, sequenced event to a pluggable sink.
+- **Pluggable model providers.** The runtime depends on a `ModelProvider`
+  protocol, not on Ollama. Providers are passed in through the constructor
+  (dependency injection), so you can swap backends or use a fake in tests.
 - **Guarded tool execution.** Every tool call is checked for permission,
   argument validity, timeout and result size before its output goes back to
   the model. Failures come back as structured errors, never as crashes.
 - **Provider-neutral schemas.** Requests, responses, messages, tool calls,
   token usage and timing metrics are Pydantic models shared by every provider.
-- **Clear error types.** Model transport and HTTP failures map to a small set
-  of `ModelProviderError` subclasses (timeout, rate limit, unavailable, …).
-- **Configurable via environment.** Model name, endpoint, timeouts and
-  connection limits come from `HARNESS_*` variables or a `.env` file.
+- **Configurable.** Model name, endpoint, timeouts and connection limits come
+  from `HARNESS_*` variables or a `.env` file; run budgets come from CLI flags.
 - **Async and strictly typed.** Built on `httpx.AsyncClient`, checked with
   `mypy --strict`.
 
@@ -33,8 +38,11 @@ flowchart TB
     Settings["Settings<br/><code>config.py</code><br/>HARNESS_* env / .env"]
 
     subgraph Runtime["runtime/"]
-        Demo["ToolCallingDemo<br/><code>tool_demo.py</code><br/>model → tools → model loop"]
-        Agent["Agent<br/><code>agent.py</code><br/>single model call, no tools"]
+        AgentRuntime["AgentRuntime<br/><code>agent.py</code><br/>model ⇄ tools loop"]
+        Budget["BudgetController<br/><code>budgets.py</code><br/>iterations · tool calls · tokens · time · repeats · failures"]
+        RunSchemas["Run schemas<br/><code>schemas.py</code><br/>AgentRun · AgentState · ExecutionBudget · AgentRunResult"]
+        Publisher["RunEventPublisher<br/><code>events.py</code><br/>sequenced ExecutionEvents"]
+        Sink{{"EventSink protocol<br/>LoggingEventSink · InMemoryEventSink"}}
     end
 
     subgraph Tools["tools/"]
@@ -42,7 +50,6 @@ flowchart TB
         Executor["ToolExecutor<br/><code>executor.py</code><br/>permission · validation · timeout · result checks"]
         Calc["Calculator tools<br/><code>calculator.py</code><br/>multiply · divide · percent_change"]
         Inv["Inventory tool<br/><code>inventory.py</code><br/>get_inventory (needs inventory:read)"]
-        ToolSchemas["Tool schemas<br/><code>schemas.py</code><br/>ToolArguments · ToolExecutionContext · ToolResult · ToolError"]
     end
 
     subgraph Models["models/"]
@@ -50,7 +57,6 @@ flowchart TB
         Ollama["OllamaProvider<br/><code>ollama.py</code>"]
         Fake["FakeModelProvider<br/>(tests)"]
         Future["Your provider<br/>(OpenAI, Anthropic, …)"]
-        Schemas["Shared schemas<br/><code>schemas.py</code><br/>Message · ToolCall · ToolDefinition · TokenUsage"]
         Errors["Error types<br/><code>errors.py</code>"]
     end
 
@@ -64,78 +70,131 @@ flowchart TB
     CLI -- "injects registry" --> Executor
     CLI -- "creates & injects" --> HTTP
     CLI -- "creates & injects" --> Ollama
-    CLI -- "injects provider, registry, executor" --> Demo
+    CLI -- "injects provider, registry,<br/>executor, event sink" --> AgentRuntime
+    CLI -- "ExecutionBudget from flags" --> AgentRuntime
 
-    Demo -- "tool definitions" --> Registry
-    Demo -- "runs tool calls" --> Executor
+    AgentRuntime -- "tracks state in" --> RunSchemas
+    AgentRuntime -- "checks limits" --> Budget
+    AgentRuntime -- "publishes events" --> Publisher --> Sink
+    AgentRuntime -- "tool definitions" --> Registry
+    AgentRuntime -- "runs tool calls" --> Executor
+    AgentRuntime -- "depends only on" --> Protocol
     Executor -- "looks up tool" --> Registry
-    Demo -- "depends only on" --> Protocol
-    Agent -- "depends only on" --> Protocol
 
     Ollama -. implements .-> Protocol
     Fake -. implements .-> Protocol
     Future -. implements .-> Protocol
     Ollama --> HTTP --> Server
-    Ollama -- "normalizes to" --> Schemas
     Ollama -- "raises" --> Errors
-    Executor -- "returns" --> ToolSchemas
 ```
 
 `main.py` is the only place that creates objects. It loads `Settings`,
 registers the calculator and inventory tools in a `ToolRegistry`, wraps that
 registry in a `ToolExecutor`, builds an `httpx.AsyncClient` and an
-`OllamaProvider`, and injects all of them into `ToolCallingDemo`. Nothing
-below `main.py` constructs its own dependencies, so any piece can be replaced
-in tests or in another entry point.
+`OllamaProvider`, and injects all of them, plus a `LoggingEventSink`, into
+`AgentRuntime`. It then runs the task with an `ExecutionBudget` built from
+the CLI flags. Nothing below `main.py` constructs its own dependencies, so any
+piece can be replaced in tests or in another entry point.
 
-`Agent` is the simpler, tool-free runner: it sends one system + user message
-pair and returns the reply.
+`AgentRuntime` creates a `BudgetController` and a `RunEventPublisher` for
+each run; these are internal to a run rather than injected.
 
-## Tool-calling flow
+## Agent loop
 
-`ToolCallingDemo.run()` makes at most two model calls: one to let the model
-choose tools, and one to turn the tool results into a final answer.
+`AgentRuntime.run()` creates an `AgentRun` (system prompt + task) and loops
+until the model answers without asking for tools, or something stops it.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User
     participant CLI as main.py
-    participant Demo as ToolCallingDemo
-    participant Registry as ToolRegistry
+    participant RT as AgentRuntime
+    participant Budget as BudgetController
     participant Model as ModelProvider (Ollama)
     participant Executor as ToolExecutor
-    participant Tool as Tool handler
+    participant Events as EventSink
 
-    User->>CLI: agent-harness "task"
-    CLI->>Demo: run(task, user_id, permissions)
-    Demo->>Demo: create ToolExecutionContext (run_id, user_id, permissions)
-    Demo->>Registry: definitions(context)
-    Registry-->>Demo: tool schemas the user is allowed to use
-    Demo->>Model: generate(system + user messages, tools)
-    Model-->>Demo: assistant message
+    User->>CLI: agent-harness "task" --max-iterations ...
+    CLI->>RT: run(task, user_id, permissions, budget)
+    RT->>Events: state_changed (created → running), run_started
 
-    alt no tool calls
-        Demo-->>CLI: response
-    else one or more tool calls
-        loop each tool call
-            Demo->>Executor: execute(call, context)
-            Executor->>Tool: handler(validated args, context)
-            Tool-->>Executor: output
-            Executor-->>Demo: ToolResult (output or error)
-            Demo->>Demo: append result as a tool message
+    loop until a final answer or a stop
+        RT->>Budget: before_inference() (time, iterations, tokens left)
+        RT->>Events: state_changed (→ inferencing), inference_started
+        RT->>Model: generate(all messages so far, allowed tool definitions)
+        Model-->>RT: assistant message + token usage
+        RT->>Budget: after_inference() (time, total tokens)
+        RT->>Events: inference_completed
+
+        alt no tool calls and non-empty answer
+            RT->>Events: state_changed (→ completed), run_terminated
+        else tool calls requested
+            RT->>Budget: before_tool_batch(calls) (tool-call cap, repeated calls)
+            RT->>Events: state_changed (→ executing_tools)
+            loop each tool call
+                RT->>Events: tool_started
+                RT->>Executor: execute(call, context)
+                Executor-->>RT: ToolResult (output or error)
+                RT->>RT: append result as a tool message
+                RT->>Events: tool_completed or tool_failed
+                RT->>Budget: check_tool_failures(), check_time()
+            end
+            RT->>Events: state_changed (→ running)
         end
-        Demo->>Model: generate(messages + tool results, tools)
-        Model-->>Demo: final assistant message
-        Demo-->>CLI: final response
     end
 
-    CLI-->>User: final answer (or a note if the model asked for more tools)
+    RT-->>CLI: AgentRunResult (state, reason, answer, usage, duration)
+    CLI-->>User: event log + result JSON
 ```
 
-Tool results go back to the model as `tool` messages, and the system prompt
-tells it to treat them as data, not instructions. If the second reply still
-asks for tools, the demo stops there and says so rather than looping.
+Any budget check that fails raises `BudgetExceeded`, which ends the run in
+the `stopped` state with the matching termination reason. The whole loop also
+runs inside `asyncio.timeout(max_duration_seconds)`, so a slow model call
+can't overrun the time budget. Tool results go back to the model as `tool`
+messages, and the system prompt tells it to treat them as data, not
+instructions.
+
+## Run states
+
+Every run follows the transitions in `ALLOWED_TRANSITIONS`
+(`runtime/schemas.py`). `AgentRun.transition()` raises on any other move, and
+each transition is published as a `state_changed` event.
+
+```mermaid
+stateDiagram-v2
+    [*] --> created
+    created --> running: execute() starts
+
+    state active {
+        running --> inferencing: budget check passed
+        inferencing --> executing_tools: model requested tools
+        executing_tools --> running: all tool results added
+    }
+
+    inferencing --> completed: non-empty final answer
+    active --> stopped: budget exceeded or time limit
+    active --> failed: model error, invalid response or internal error
+    active --> cancelled: task cancelled
+    created --> failed
+    created --> cancelled
+
+    completed --> [*]
+    stopped --> [*]
+    failed --> [*]
+    cancelled --> [*]
+```
+
+Each terminal state carries a `TerminationReason`:
+
+- **completed:** `completed`
+- **stopped:** `max_iterations`, `max_tool_calls`, `token_budget_exceeded`,
+  `time_budget_exceeded`, `repeated_tool_call`, `too_many_tool_failures`
+- **failed:** `model_error` (any `ModelProviderError`),
+  `invalid_model_response` (empty answer, truncated by the token limit, wrong
+  role, or missing/duplicate tool call IDs), `internal_error`
+- **cancelled:** `cancelled` (the `CancelledError` is re-raised after the run
+  is recorded)
 
 ## Tool execution pipeline
 
@@ -163,7 +222,8 @@ flowchart TD
 
 Permissions are enforced twice: `ToolRegistry.definitions()` hides tools the
 user can't use, and the executor rejects them anyway in case the model asks
-for one by name.
+for one by name. Failed tool calls count toward the consecutive-failure
+budget, so a model that keeps getting a tool wrong is stopped.
 
 ## Getting started
 
@@ -180,21 +240,38 @@ Install dependencies:
 uv sync
 ```
 
-Run the tool-calling demo (defaults to "Use the multiply tool to calculate
-347 times 829."):
+Run the agent with the default task (look up LAPTOP-001 and MONITOR-001
+inventory, multiply the laptop quantity by 12, then divide by the monitor
+quantity):
 
 ```bash
 uv run agent-harness
 ```
 
-Or give it your own task:
+Or give it your own task and limits:
 
 ```bash
-uv run agent-harness "How many LAPTOP-001 units are in stock?"
+uv run agent-harness "How many KEYBOARD-001 units are in stock?" --max-iterations 5 --max-seconds 60
 ```
 
-For each tool the model calls, it prints the tool name, call ID and the
-`ToolResult` as JSON, then the final answer.
+While it runs, each execution event is logged as a JSON line. At the end it
+prints the `AgentRunResult`: run ID, final state, termination reason, answer,
+usage counters and duration.
+
+### CLI options
+
+| Option                      | Default  | Description                                    |
+| --------------------------- | -------- | ---------------------------------------------- |
+| `task`                      | see above| What the agent should do                       |
+| `--think` / `--no-think`    | off      | Enable the model's thinking mode (Ollama)      |
+| `--max-iterations`          | `10`     | Maximum model calls per run                    |
+| `--max-tokens`              | `20000`  | Maximum input + output tokens across the run   |
+| `--max-seconds`             | `180`    | Wall-clock limit for the whole run             |
+
+The CLI also fixes the remaining budget limits at 20 tool calls, 3 identical
+tool calls (same name and arguments), and 3 consecutive tool failures. Each
+model call asks for at most 2,048 output tokens, or fewer if the token budget
+is nearly used up.
 
 ## Configuration
 
@@ -216,6 +293,27 @@ cp .env.example .env
 | `HARNESS_MAX_CONNECTIONS` | `20`                     | Connection pool size                  |
 
 `.env` is git-ignored; keep real values there and only commit `.env.example`.
+
+## Execution events
+
+`RunEventPublisher` numbers each event within a run and hands it to an
+`EventSink`. A failing sink is logged and ignored, so observability can never
+break a run.
+
+| Event                 | Data                                                        |
+| --------------------- | ----------------------------------------------------------- |
+| `run_started`         | none                                                        |
+| `state_changed`       | `previous_state`, `current_state`                           |
+| `inference_started`   | `iteration`, `message_count`, `remaining_tokens`            |
+| `inference_completed` | `iteration`, `input_tokens`, `output_tokens`, `tool_call_count`, `finish_reason` |
+| `tool_started`        | `call_id`, `tool_name`                                      |
+| `tool_completed`      | `call_id`, `tool_name`, `duration_ms`, `success`            |
+| `tool_failed`         | same as `tool_completed`, plus `error_code`                 |
+| `run_terminated`      | `state`, `reason`, `inference_calls`, `tool_calls`, `total_tokens` |
+
+Built-in sinks: `LoggingEventSink` (logs each event as JSON at INFO level, the
+CLI default) and `InMemoryEventSink` (collects events in a list, for tests).
+Any class with an `emit(event)` method can be used instead.
 
 ## Tools
 
@@ -245,7 +343,9 @@ class WeatherArguments(ToolArguments):
     city: str = Field(min_length=1, description="City name")
 
 
-async def get_weather(args: WeatherArguments, context: ToolExecutionContext) -> dict[str, str]:
+async def get_weather(
+    args: WeatherArguments, context: ToolExecutionContext
+) -> dict[str, str]:
     return {"city": args.city, "forecast": "sunny"}
 
 
@@ -281,11 +381,17 @@ class ModelProvider(Protocol):
     async def generate(self, request: ModelRequest) -> ModelResponse: ...
 ```
 
-Runners receive their provider (and, for `ToolCallingDemo`, the registry and
-executor) through the constructor and never create them:
+`AgentRuntime` receives its provider, tool registry, tool executor and event
+sink through the constructor and never creates them:
 
 ```python
-demo = ToolCallingDemo(provider=provider, registry=registry, executor=executor)
+runtime = AgentRuntime(
+    provider=provider,
+    registry=registry,
+    executor=executor,
+    event_sink=LoggingEventSink(),
+)
+result = await runtime.run(task, user_id="local-developer", budget=ExecutionBudget())
 ```
 
 Providers also receive their dependencies rather than building them:
@@ -301,15 +407,17 @@ kept on `Message.thinking`.
    `async def generate(self, request: ModelRequest) -> ModelResponse`.
 2. Translate `ModelRequest` (messages, tools, temperature, max tokens) into the
    backend's API format, including assistant tool calls and `tool` messages.
-3. Normalize the reply into a `ModelResponse`, filling `usage` and `metrics`
-   where the backend reports them, and give every `ToolCall` an `id`.
-4. Map failures to the errors in `models/errors.py` so callers can handle every
-   provider the same way.
+3. Normalize the reply into a `ModelResponse`, filling `usage` (the runtime's
+   token budget depends on it) and `metrics` where the backend reports them,
+   and give every `ToolCall` a unique `id`.
+4. Map failures to the errors in `models/errors.py`; the runtime turns any of
+   them into a `failed` run with reason `model_error`.
 5. Construct it in `main.py` (or your own composition root) and inject it.
 
 ### Testing with a fake provider
 
-Because of injection, runner logic can be tested without a model server:
+Because of injection, the whole agent loop can be tested without a model
+server, using a fake provider and an in-memory event sink:
 
 ```python
 class FakeModelProvider:
@@ -321,11 +429,20 @@ class FakeModelProvider:
         )
 
 
-agent = Agent(provider=FakeModelProvider())
+registry = ToolRegistry()
+sink = InMemoryEventSink()
+runtime = AgentRuntime(
+    provider=FakeModelProvider(),
+    registry=registry,
+    executor=ToolExecutor(registry),
+    event_sink=sink,
+)
+result = await runtime.run("task", user_id="test")
+assert result.state == AgentState.COMPLETED
 ```
 
-See `tests/unit/test_agent.py` and `tests/unit/test_tool_demo.py` for full
-examples.
+See `tests/unit/test_agent.py` for scripted multi-step runs, budget stops and
+event assertions.
 
 ## Error handling
 
@@ -340,9 +457,10 @@ Model provider failures raise exceptions derived from `ModelProviderError`:
 | `ModelRequestError`     | The server rejected the request (other 4xx)    |
 | `ModelResponseError`    | The reply was malformed, incomplete or invalid |
 
-Tool failures don't raise. They come back as a `ToolResult` with
-`success=false` and one of the `ToolErrorCode` values shown in the
-[pipeline diagram](#tool-execution-pipeline).
+`AgentRuntime` catches these and ends the run as `failed` / `model_error`
+rather than raising. Tool failures don't raise either: they come back as a
+`ToolResult` with `success=false` and one of the `ToolErrorCode` values shown
+in the [pipeline diagram](#tool-execution-pipeline).
 
 ## Project layout
 
@@ -351,8 +469,11 @@ src/agent_harness/
 ├── main.py              # CLI entry point and composition root (wires dependencies)
 ├── config.py            # Settings loaded from HARNESS_* env vars / .env
 ├── runtime/
-│   ├── agent.py         # Agent: one model call, no tools
-│   └── tool_demo.py     # ToolCallingDemo: model → tools → model
+│   ├── agent.py         # AgentRuntime: the model ⇄ tools loop
+│   ├── budgets.py       # BudgetController and BudgetExceeded
+│   ├── events.py        # ExecutionEvent, EventSink, RunEventPublisher
+│   ├── schemas.py       # AgentRun, AgentState, ExecutionBudget, AgentRunResult
+│   └── tool_demo.py     # ToolCallingDemo: earlier two-call demo (not used by the CLI)
 ├── models/
 │   ├── base.py          # ModelProvider protocol
 │   ├── schemas.py       # Provider-neutral request/response models
@@ -364,7 +485,7 @@ src/agent_harness/
     ├── schemas.py       # ToolArguments, ToolExecutionContext, ToolResult, ToolError
     ├── calculator.py    # multiply, divide, percent_change
     └── inventory.py     # get_inventory
-tests/unit/              # Agent, demo, provider, registry, executor and schema tests
+tests/unit/              # Runtime, budgets, state, provider, tools and schema tests
 ```
 
 ## Development

@@ -341,6 +341,7 @@ async def test_cancellation_propagates(
     with pytest.raises(asyncio.CancelledError):
         await task
 
+
 @pytest.mark.parametrize(
     "old_value, new_value, expected",
     [

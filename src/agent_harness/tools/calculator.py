@@ -9,6 +9,7 @@ from agent_harness.tools.schemas import (
     ToolExecutionContext,
 )
 
+
 class PercentChangeArguments(ToolArguments):
     old_value: float = Field(
         description="Original (baseline) value. Must not be zero.",
@@ -19,6 +20,7 @@ class PercentChangeArguments(ToolArguments):
         description="New value to compare against the original.",
         allow_inf_nan=False,
     )
+
 
 class MultiplyArguments(ToolArguments):
     a: int = Field(
@@ -65,6 +67,7 @@ async def percent_change(
     change = (args.new_value - args.old_value) / abs(args.old_value) * 100
 
     return round(change, 4)
+
 
 async def divide(
     args: DivideArguments,
