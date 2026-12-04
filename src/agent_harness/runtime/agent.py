@@ -3,6 +3,12 @@ import logging
 
 from pydantic import JsonValue
 
+from agent_harness.context.engine import ContextEngine
+from agent_harness.context.errors import (
+    ArtifactError,
+    ContextWindowExceeded,
+    InvalidConversation,
+)
 from agent_harness.models.base import ModelProvider
 from agent_harness.models.errors import (
     ModelConnectionError,
@@ -15,6 +21,7 @@ from agent_harness.models.errors import (
 from agent_harness.models.schemas import (
     Message,
     ModelRequest,
+    ModelResponse,
     Role,
 )
 from agent_harness.runtime.budgets import (
@@ -80,6 +87,7 @@ class AgentRuntime:
         executor: ToolExecutor,
         event_sink: EventSink | None = None,
         max_output_tokens_per_inference: int = 2048,
+        context_engine: ContextEngine | None = None,
     ) -> None:
 
         if max_output_tokens_per_inference <= 0:
@@ -92,6 +100,8 @@ class AgentRuntime:
         self._event_sink = event_sink if event_sink is not None else LoggingEventSink()
 
         self._max_output_tokens = max_output_tokens_per_inference
+
+        self._context_engine = context_engine
 
     def create_run(
         self,
@@ -215,7 +225,29 @@ class AgentRuntime:
                 TerminationReason.MODEL_ERROR,
                 events,
             )
+        except ContextWindowExceeded:
+            self._terminate(
+                run,
+                AgentState.STOPPED,
+                TerminationReason.CONTEXT_WINDOW_EXCEEDED,
+                events,
+            )
 
+        except InvalidConversation:
+            self._terminate(
+                run,
+                AgentState.FAILED,
+                TerminationReason.INVALID_CONVERSATION,
+                events,
+            )
+
+        except ArtifactError:
+            self._terminate(
+                run,
+                AgentState.FAILED,
+                TerminationReason.ARTIFACT_ERROR,
+                events,
+            )
         except Exception:
             logger.exception("Unexpected agent runtime failure")
 
@@ -256,14 +288,45 @@ class AgentRuntime:
                 events,
             )
 
+            requested_output = min(
+                self._max_output_tokens,
+                budget.remaining_tokens,
+            )
+
+            selected_messages = list(run.messages)
+
+            if self._context_engine is not None:
+                context_result = self._context_engine.prepare(
+                    messages=run.messages,
+                    tools=definitions,
+                    requested_output_tokens=requested_output,
+                    remaining_total_tokens=(budget.remaining_tokens),
+                )
+
+                selected_messages = context_result.messages
+
+                requested_output = context_result.stats.reserved_output_tokens
+
+                stats = context_result.stats
+
+                events.publish(
+                    EventType.CONTEXT_PREPARED,
+                    original_messages=(stats.original_message_count),
+                    selected_messages=(stats.selected_message_count),
+                    original_estimated_tokens=(stats.original_estimated_tokens),
+                    selected_estimated_tokens=(stats.selected_estimated_tokens),
+                    dropped_groups=stats.dropped_groups,
+                    compacted_outputs=(stats.compacted_tool_outputs),
+                    summary_included=stats.summary_included,
+                )
+
+            budget.check_time()
+
             request = ModelRequest(
-                messages=list(run.messages),
+                messages=selected_messages,
                 tools=definitions,
                 temperature=0.0,
-                max_tokens=min(
-                    self._max_output_tokens,
-                    budget.remaining_tokens,
-                ),
+                max_tokens=requested_output,
             )
 
             run.usage.inference_calls += 1
@@ -277,12 +340,8 @@ class AgentRuntime:
 
             response = await self._provider.generate(request)
 
-            input_tokens = (
-                response.usage.input_tokens if response.usage else 0
-            )
-            output_tokens = (
-                response.usage.output_tokens if response.usage else 0
-            )
+            input_tokens = response.usage.input_tokens if response.usage else 0
+            output_tokens = response.usage.output_tokens if response.usage else 0
 
             run.usage.input_tokens += input_tokens
 
@@ -309,6 +368,7 @@ class AgentRuntime:
                     AgentState.FAILED,
                     TerminationReason.INVALID_MODEL_RESPONSE,
                     events,
+                    **_model_output_details(response, "unexpected_role"),
                 )
 
                 return
@@ -322,6 +382,7 @@ class AgentRuntime:
                     AgentState.FAILED,
                     TerminationReason.INVALID_MODEL_RESPONSE,
                     events,
+                    **_model_output_details(response, "output_truncated"),
                 )
 
                 return
@@ -335,6 +396,7 @@ class AgentRuntime:
                         AgentState.FAILED,
                         TerminationReason.INVALID_MODEL_RESPONSE,
                         events,
+                        **_model_output_details(response, "empty_answer"),
                     )
 
                     return
@@ -360,6 +422,7 @@ class AgentRuntime:
                     AgentState.FAILED,
                     TerminationReason.INVALID_MODEL_RESPONSE,
                     events,
+                    **_model_output_details(response, "invalid_tool_call_ids"),
                 )
 
                 return
@@ -441,6 +504,7 @@ class AgentRuntime:
         state: AgentState,
         reason: TerminationReason,
         events: RunEventPublisher,
+        **details: JsonValue,
     ) -> None:
 
         run.termination_reason = reason
@@ -459,4 +523,39 @@ class AgentRuntime:
             inference_calls=run.usage.inference_calls,
             tool_calls=run.usage.tool_calls,
             total_tokens=run.usage.total_tokens,
+            **details,
         )
+
+
+MAX_EVENT_TEXT_CHARS = 2000
+
+
+def _truncate_for_event(text: str | None) -> str | None:
+    """Keep the head and tail of long text so event logs stay readable."""
+
+    if text is None or len(text) <= MAX_EVENT_TEXT_CHARS:
+        return text
+
+    half = MAX_EVENT_TEXT_CHARS // 2
+    omitted = len(text) - 2 * half
+
+    return f"{text[:half]}\n...[{omitted} chars omitted]...\n{text[-half:]}"
+
+
+def _model_output_details(
+    response: ModelResponse,
+    detail: str,
+) -> dict[str, JsonValue]:
+    """Describe what the model returned, for diagnosing invalid responses."""
+
+    message = response.message
+
+    return {
+        "detail": detail,
+        "finish_reason": response.finish_reason,
+        "message_role": message.role.value,
+        "content_chars": len(message.content),
+        "content": _truncate_for_event(message.content),
+        "thinking": _truncate_for_event(message.thinking),
+        "tool_call_names": [call.name for call in message.tool_calls],
+    }

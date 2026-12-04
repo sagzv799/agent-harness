@@ -39,6 +39,10 @@ class TerminationReason(StrEnum):
     INTERNAL_ERROR = "internal_error"
     CANCELLED = "cancelled"
 
+    CONTEXT_WINDOW_EXCEEDED = "context_window_exceeded"
+    INVALID_CONVERSATION = "invalid_conversation"
+    ARTIFACT_ERROR = "artifact_error"
+
 
 TERMINAL_STATES = frozenset(
     {

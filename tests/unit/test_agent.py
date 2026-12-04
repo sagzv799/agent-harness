@@ -1,9 +1,16 @@
 import asyncio
 import json
 from collections import deque
+from pathlib import Path
 
 import pytest
 
+from agent_harness.context.artifacts import LocalArtifactStore
+from agent_harness.context.compaction import ToolOutputCompactor
+from agent_harness.context.engine import ContextEngine
+from agent_harness.context.schemas import ContextPolicy
+from agent_harness.context.summarizer import ExtractiveSummarizer
+from agent_harness.context.tokenizer import HeuristicTokenEstimator
 from agent_harness.models.errors import (
     ModelConnectionError,
 )
@@ -484,6 +491,60 @@ async def test_truncated_response() -> None:
     assert result.answer is None
 
 
+async def test_truncated_response_reports_model_output() -> None:
+
+    content = "a" * 1500 + "b" * 1500
+
+    response = answer_response(content)
+
+    response.finish_reason = "length"
+
+    response.message.thinking = "short thought"
+
+    provider = ScriptedModelProvider([response])
+
+    runtime, sink = make_runtime(provider)
+
+    await runtime.run(
+        task="Calculate",
+        user_id="test-user",
+    )
+
+    terminated = sink.events[-1]
+
+    assert terminated.type == EventType.RUN_TERMINATED
+
+    data = terminated.data
+
+    assert data["reason"] == TerminationReason.INVALID_MODEL_RESPONSE.value
+    assert data["detail"] == "output_truncated"
+    assert data["finish_reason"] == "length"
+    assert data["content_chars"] == 3000
+    assert data["thinking"] == "short thought"
+    assert data["tool_call_names"] == []
+
+    reported = data["content"]
+
+    assert isinstance(reported, str)
+    assert reported.startswith("a" * 1000)
+    assert reported.endswith("b" * 1000)
+    assert "[1000 chars omitted]" in reported
+
+
+async def test_successful_run_has_no_model_output_details() -> None:
+
+    provider = ScriptedModelProvider([answer_response("42")])
+
+    runtime, sink = make_runtime(provider)
+
+    await runtime.run(
+        task="Calculate",
+        user_id="test-user",
+    )
+
+    assert "content" not in sink.events[-1].data
+
+
 async def test_model_connection_failure() -> None:
 
     class FailingProvider(ScriptedModelProvider):
@@ -573,3 +634,47 @@ async def test_external_cancellation() -> None:
     assert run.termination_reason == TerminationReason.CANCELLED
 
     assert sink.events[-1].type == EventType.RUN_TERMINATED
+
+
+async def test_runtime_uses_context_engine(
+    tmp_path: Path,
+) -> None:
+
+    provider = ScriptedModelProvider(
+        [
+            answer_response("Hello"),
+        ]
+    )
+
+    registry = ToolRegistry()
+
+    sink = InMemoryEventSink()
+
+    engine = ContextEngine(
+        policy=ContextPolicy(
+            context_window=8192,
+            reserved_output_tokens=256,
+        ),
+        estimator=HeuristicTokenEstimator(),
+        compactor=ToolOutputCompactor(LocalArtifactStore(tmp_path)),
+        summarizer=ExtractiveSummarizer(),
+    )
+
+    runtime = AgentRuntime(
+        provider=provider,
+        registry=registry,
+        executor=ToolExecutor(registry),
+        event_sink=sink,
+        context_engine=engine,
+    )
+
+    result = await runtime.run(
+        task="Say hello",
+        user_id="test-user",
+    )
+
+    assert result.state == AgentState.COMPLETED
+
+    assert provider.requests[0].max_tokens == 256
+
+    assert any(event.type == EventType.CONTEXT_PREPARED for event in sink.events)

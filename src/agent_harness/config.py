@@ -25,3 +25,25 @@ class Settings(BaseSettings):
     pool_timeout: float = Field(default=5.0, gt=0)
 
     max_connections: int = Field(default=20, gt=0)
+
+    context_window: int = Field(
+        default=8192,
+        ge=512,
+    )
+
+    context_output_reserve: int = Field(
+        default=2048,
+        gt=0,
+    )
+
+    context_safety_margin: int = Field(
+        default=256,
+        ge=0,
+    )
+
+    max_tool_output_bytes: int = Field(
+        default=4096,
+        ge=512,
+    )
+
+    artifact_root: str = ".artifacts"

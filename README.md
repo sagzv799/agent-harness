@@ -3,7 +3,8 @@
 A small, typed Python harness for running autonomous LLM agents that call
 tools, against pluggable model providers. It ships with an
 [Ollama](https://ollama.com) provider for running local models, an agent
-runtime with a state machine, budgets and execution events, a tool registry
+runtime with a state machine, budgets and execution events, a context engine
+that keeps each request inside the model's context window, a tool registry
 and a sandboxed tool executor, and a few example tools (calculator and
 inventory lookup).
 
@@ -15,8 +16,13 @@ inventory lookup).
   calls and consecutive tool failures are all capped.
 - **Explicit state machine.** Every run moves through well-defined states, and
   illegal transitions raise instead of silently corrupting a run.
-- **Execution events.** Each state change, model call and tool call is
-  published as a structured, sequenced event to a pluggable sink.
+- **Context window management.** Before every model call, a context engine
+  estimates the request size and, if it won't fit, moves oversized tool
+  outputs to an artifact store, drops the oldest turns, and replaces them
+  with a short summary, without ever splitting a tool call from its results.
+- **Execution events.** Each state change, context preparation, model call
+  and tool call is published as a structured, sequenced event to a pluggable
+  sink.
 - **Pluggable model providers.** The runtime depends on a `ModelProvider`
   protocol, not on Ollama. Providers are passed in through the constructor
   (dependency injection), so you can swap backends or use a fake in tests.
@@ -45,6 +51,15 @@ flowchart TB
         Sink{{"EventSink protocol<br/>LoggingEventSink · InMemoryEventSink"}}
     end
 
+    subgraph Context["context/"]
+        Engine["ContextEngine<br/><code>engine.py</code><br/>fits each request into the context window"]
+        Grouping["Message grouping<br/><code>grouping.py</code><br/>pins system + task, keeps tool calls with their results"]
+        Estimator{{"TokenEstimator protocol<br/><code>tokenizer.py</code><br/>HeuristicTokenEstimator"}}
+        Compactor["ToolOutputCompactor<br/><code>compaction.py</code><br/>large tool output → preview + artifact ID"]
+        Store{{"ArtifactStore protocol<br/><code>artifacts.py</code><br/>LocalArtifactStore (.artifacts/)"}}
+        Summarizer{{"Summarizer protocol<br/><code>summarizer.py</code><br/>ExtractiveSummarizer"}}
+    end
+
     subgraph Tools["tools/"]
         Registry["ToolRegistry<br/><code>registry.py</code><br/>ToolSpec per tool, filtered by permission"]
         Executor["ToolExecutor<br/><code>executor.py</code><br/>permission · validation · timeout · result checks"]
@@ -70,8 +85,15 @@ flowchart TB
     CLI -- "injects registry" --> Executor
     CLI -- "creates & injects" --> HTTP
     CLI -- "creates & injects" --> Ollama
-    CLI -- "injects provider, registry,<br/>executor, event sink" --> AgentRuntime
+    CLI -- "injects provider, registry,<br/>executor, event sink,<br/>context engine" --> AgentRuntime
     CLI -- "ExecutionBudget from flags" --> AgentRuntime
+    CLI -- "ContextPolicy from settings,<br/>estimator, compactor, summarizer" --> Engine
+
+    AgentRuntime -- "prepare() before<br/>each model call" --> Engine
+    Engine --> Grouping
+    Engine --> Estimator
+    Engine --> Compactor --> Store
+    Engine --> Summarizer
 
     AgentRuntime -- "tracks state in" --> RunSchemas
     AgentRuntime -- "checks limits" --> Budget
@@ -89,15 +111,18 @@ flowchart TB
 ```
 
 `main.py` is the only place that creates objects. It loads `Settings`,
-registers the calculator and inventory tools in a `ToolRegistry`, wraps that
-registry in a `ToolExecutor`, builds an `httpx.AsyncClient` and an
-`OllamaProvider`, and injects all of them, plus a `LoggingEventSink`, into
-`AgentRuntime`. It then runs the task with an `ExecutionBudget` built from
+builds a `ContextEngine` from a `ContextPolicy` (window size, output reserve,
+safety margin, tool-output limit) with a `LocalArtifactStore`, registers the
+calculator and inventory tools in a `ToolRegistry`, wraps that registry in a
+`ToolExecutor`, builds an `httpx.AsyncClient` and an `OllamaProvider`, and
+injects all of them, plus a `LoggingEventSink`, into `AgentRuntime`. It then runs the task with an `ExecutionBudget` built from
 the CLI flags. Nothing below `main.py` constructs its own dependencies, so any
 piece can be replaced in tests or in another entry point.
 
 `AgentRuntime` creates a `BudgetController` and a `RunEventPublisher` for
-each run; these are internal to a run rather than injected.
+each run; these are internal to a run rather than injected. The context
+engine is optional: without one, the runtime sends the full message history
+on every call.
 
 ## Agent loop
 
@@ -111,6 +136,7 @@ sequenceDiagram
     participant CLI as main.py
     participant RT as AgentRuntime
     participant Budget as BudgetController
+    participant Ctx as ContextEngine
     participant Model as ModelProvider (Ollama)
     participant Executor as ToolExecutor
     participant Events as EventSink
@@ -121,8 +147,11 @@ sequenceDiagram
 
     loop until a final answer or a stop
         RT->>Budget: before_inference() (time, iterations, tokens left)
-        RT->>Events: state_changed (→ inferencing), inference_started
-        RT->>Model: generate(all messages so far, allowed tool definitions)
+        RT->>Events: state_changed (→ inferencing)
+        RT->>Ctx: prepare(full history, tools, requested output, tokens left)
+        Ctx-->>RT: messages that fit + stats (compacted, dropped, summarized)
+        RT->>Events: context_prepared, inference_started
+        RT->>Model: generate(prepared messages, allowed tool definitions)
         Model-->>RT: assistant message + token usage
         RT->>Budget: after_inference() (time, total tokens)
         RT->>Events: inference_completed
@@ -148,8 +177,10 @@ sequenceDiagram
     CLI-->>User: event log + result JSON
 ```
 
-Any budget check that fails raises `BudgetExceeded`, which ends the run in
-the `stopped` state with the matching termination reason. The whole loop also
+The run keeps the full history; only the copy sent to the model is trimmed,
+so nothing is lost from the run record. Any budget check that fails raises
+`BudgetExceeded`, which ends the run in the `stopped` state with the matching
+termination reason. The whole loop also
 runs inside `asyncio.timeout(max_duration_seconds)`, so a slow model call
 can't overrun the time budget. Tool results go back to the model as `tool`
 messages, and the system prompt tells it to treat them as data, not
@@ -173,8 +204,8 @@ stateDiagram-v2
     }
 
     inferencing --> completed: non-empty final answer
-    active --> stopped: budget exceeded or time limit
-    active --> failed: model error, invalid response or internal error
+    active --> stopped: budget, time limit or context won't fit
+    active --> failed: model, response, conversation, artifact or internal error
     active --> cancelled: task cancelled
     created --> failed
     created --> cancelled
@@ -189,12 +220,60 @@ Each terminal state carries a `TerminationReason`:
 
 - **completed:** `completed`
 - **stopped:** `max_iterations`, `max_tool_calls`, `token_budget_exceeded`,
-  `time_budget_exceeded`, `repeated_tool_call`, `too_many_tool_failures`
+  `time_budget_exceeded`, `repeated_tool_call`, `too_many_tool_failures`,
+  `context_window_exceeded` (the system prompt, task, tools and most recent
+  turn can't fit even after trimming)
 - **failed:** `model_error` (any `ModelProviderError`),
   `invalid_model_response` (empty answer, truncated by the token limit, wrong
-  role, or missing/duplicate tool call IDs), `internal_error`
+  role, or missing/duplicate tool call IDs), `invalid_conversation` (history
+  breaks the message rules, such as a tool result with no matching call),
+  `artifact_error` (a large tool output couldn't be stored), `internal_error`
 - **cancelled:** `cancelled` (the `CancelledError` is re-raised after the run
   is recorded)
+
+## Context management
+
+`ContextEngine.prepare()` runs before every model call. It returns the
+messages to send and how many output tokens to reserve, or raises if the
+essentials can't fit.
+
+```mermaid
+flowchart TD
+    Start(["Full run history + tool definitions"]) --> Group["Group messages<br/>pinned: system prompt + task<br/>groups: each assistant tool call with all its results"]
+    Group -- "broken history" --> E1["InvalidConversation<br/>→ failed / invalid_conversation"]
+    Group --> Limit["Input limit = min(context window, tokens left in budget)<br/>− output reserve − safety margin"]
+    Limit -- "≤ 0" --> E2["ContextWindowExceeded<br/>→ stopped / context_window_exceeded"]
+    Limit --> Fits{"Estimated size<br/>≤ input limit?"}
+    Fits -- yes --> Send(["Send history unchanged"])
+    Fits -- no --> Pinned{"Pinned messages + tools<br/>fit on their own?"}
+    Pinned -- no --> E2
+    Pinned -- yes --> Compact["Compact tool outputs over max_tool_output_bytes<br/>full text → ArtifactStore<br/>message → artifact ID + head/tail preview"]
+    Compact --> Drop{"Fits now?"}
+    Drop -- no --> Min{"More groups than<br/>min_recent_groups?"}
+    Min -- yes --> DropOld["Drop the oldest group"] --> Drop
+    Min -- no --> E2
+    Drop -- yes --> Dropped{"Any groups dropped?"}
+    Dropped -- no --> SendTrim(["Send compacted history"])
+    Dropped -- yes --> Summary["Summarize dropped groups<br/>append to the task message as untrusted data<br/>halve the summary until it fits"]
+    Summary --> SendSum(["Send pinned + summary + recent groups"])
+```
+
+- **Token estimates** come from `HeuristicTokenEstimator`: about 3 bytes per
+  token on the serialized messages and tool schemas, plus a fixed overhead
+  per message and per request. Swap in a real tokenizer by implementing the
+  `TokenEstimator` protocol.
+- **Groups stay whole.** An assistant message that requests tools is always
+  kept or dropped together with all of its tool results, so the model never
+  sees a call without its answer, or the reverse.
+- **Compacted outputs** are stored by SHA-256 in `LocalArtifactStore`
+  (`.artifacts/` by default, git-ignored). The model sees a JSON stub with
+  `compacted`, `artifact_id`, `original_size_bytes`, `head` and `tail`.
+- **Summaries** come from `ExtractiveSummarizer`: the most recent dropped
+  requests, results and messages, each cut to 300 characters, up to
+  `summary_max_chars` (2,000) in total. They're wrapped in markers that label
+  them as untrusted execution history.
+- **Ollama** is also told the window size (`num_ctx`), so the server doesn't
+  silently truncate the prompt at its own default.
 
 ## Tool execution pipeline
 
@@ -271,7 +350,8 @@ usage counters and duration.
 The CLI also fixes the remaining budget limits at 20 tool calls, 3 identical
 tool calls (same name and arguments), and 3 consecutive tool failures. Each
 model call asks for at most 2,048 output tokens, or fewer if the token budget
-is nearly used up.
+or `HARNESS_CONTEXT_OUTPUT_RESERVE` is lower. Context window settings are in
+[Configuration](#configuration).
 
 ## Configuration
 
@@ -291,6 +371,11 @@ cp .env.example .env
 | `HARNESS_WRITE_TIMEOUT`   | `10.0`                   | Seconds to send the request           |
 | `HARNESS_POOL_TIMEOUT`    | `5.0`                    | Seconds to wait for a free connection |
 | `HARNESS_MAX_CONNECTIONS` | `20`                     | Connection pool size                  |
+| `HARNESS_CONTEXT_WINDOW`  | `8192`                   | Model context window in tokens (min 512); also sent to Ollama as `num_ctx` |
+| `HARNESS_CONTEXT_OUTPUT_RESERVE` | `2048`            | Most tokens kept free for the model's reply |
+| `HARNESS_CONTEXT_SAFETY_MARGIN`  | `256`             | Extra tokens left free to absorb estimate error |
+| `HARNESS_MAX_TOOL_OUTPUT_BYTES`  | `4096`            | Tool outputs larger than this (min 512) are compacted when context is tight |
+| `HARNESS_ARTIFACT_ROOT`   | `.artifacts`             | Folder where compacted tool outputs are stored |
 
 `.env` is git-ignored; keep real values there and only commit `.env.example`.
 
@@ -309,7 +394,13 @@ break a run.
 | `tool_started`        | `call_id`, `tool_name`                                      |
 | `tool_completed`      | `call_id`, `tool_name`, `duration_ms`, `success`            |
 | `tool_failed`         | same as `tool_completed`, plus `error_code`                 |
-| `run_terminated`      | `state`, `reason`, `inference_calls`, `tool_calls`, `total_tokens` |
+| `context_prepared`    | `original_messages`, `selected_messages`, `original_estimated_tokens`, `selected_estimated_tokens`, `dropped_groups`, `compacted_outputs`, `summary_included` |
+| `run_terminated`      | `state`, `reason`, `inference_calls`, `tool_calls`, `total_tokens`; for `invalid_model_response` also `detail`, `finish_reason`, `message_role`, `content_chars`, `content`, `thinking`, `tool_call_names` |
+
+For an invalid model response, `detail` says what went wrong
+(`unexpected_role`, `output_truncated`, `empty_answer` or
+`invalid_tool_call_ids`), and `content` and `thinking` are cut to their
+first and last 1,000 characters so the log stays readable.
 
 Built-in sinks: `LoggingEventSink` (logs each event as JSON at INFO level, the
 CLI default) and `InMemoryEventSink` (collects events in a list, for tests).
@@ -398,8 +489,14 @@ Providers also receive their dependencies rather than building them:
 `OllamaProvider` takes a ready-made `httpx.AsyncClient`, so the caller owns
 timeouts, connection pooling and lifecycle (`async with`), and tests can pass a
 client backed by `httpx.MockTransport`. It also accepts an optional `think`
-flag for models that support Ollama's thinking mode; the model's reasoning is
-kept on `Message.thinking`.
+flag for models that support Ollama's thinking mode (the model's reasoning is
+kept on `Message.thinking`), and an optional `context_window`, sent to Ollama
+as `num_ctx`.
+
+The context engine is built the same way: `ContextEngine` receives its
+policy, `TokenEstimator`, `ToolOutputCompactor` (which receives an
+`ArtifactStore`) and `Summarizer`, and each of those is a protocol or a small
+class you can replace.
 
 ### Adding a provider
 
@@ -474,6 +571,15 @@ src/agent_harness/
 │   ├── events.py        # ExecutionEvent, EventSink, RunEventPublisher
 │   ├── schemas.py       # AgentRun, AgentState, ExecutionBudget, AgentRunResult
 │   └── tool_demo.py     # ToolCallingDemo: earlier two-call demo (not used by the CLI)
+├── context/
+│   ├── engine.py        # ContextEngine: fits each request into the context window
+│   ├── grouping.py      # Pins system + task, groups tool calls with their results
+│   ├── tokenizer.py     # TokenEstimator protocol, HeuristicTokenEstimator
+│   ├── compaction.py    # ToolOutputCompactor: large outputs → artifact + preview
+│   ├── artifacts.py     # ArtifactStore protocol, LocalArtifactStore
+│   ├── summarizer.py    # Summarizer protocol, ExtractiveSummarizer
+│   ├── schemas.py       # ContextPolicy, ContextStats, ContextResult
+│   └── errors.py        # ContextWindowExceeded, InvalidConversation, ArtifactError
 ├── models/
 │   ├── base.py          # ModelProvider protocol
 │   ├── schemas.py       # Provider-neutral request/response models
@@ -484,8 +590,9 @@ src/agent_harness/
     ├── executor.py      # ToolExecutor: guarded tool execution
     ├── schemas.py       # ToolArguments, ToolExecutionContext, ToolResult, ToolError
     ├── calculator.py    # multiply, divide, percent_change
-    └── inventory.py     # get_inventory
-tests/unit/              # Runtime, budgets, state, provider, tools and schema tests
+    ├── inventory.py     # get_inventory
+    └── artifact_reader.py # ArtifactReader: paged reads from the artifact store (not registered as a tool yet)
+tests/unit/              # Runtime, budgets, state, context, provider, tools and schema tests
 ```
 
 ## Development

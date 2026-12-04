@@ -17,3 +17,4 @@ wheels/
 # Test coverage
 .coverage
 htmlcov/
+.artifacts/

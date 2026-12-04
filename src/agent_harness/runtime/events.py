@@ -20,6 +20,7 @@ class EventType(StrEnum):
     TOOL_FAILED = "tool_failed"
 
     RUN_TERMINATED = "run_terminated"
+    CONTEXT_PREPARED = "context_prepared"
 
 
 class ExecutionEvent(BaseModel):

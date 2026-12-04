@@ -1,10 +1,17 @@
 import argparse
 import asyncio
 import logging
+from pathlib import Path
 
 import httpx
 
 from agent_harness.config import Settings
+from agent_harness.context.artifacts import LocalArtifactStore
+from agent_harness.context.compaction import ToolOutputCompactor
+from agent_harness.context.engine import ContextEngine
+from agent_harness.context.schemas import ContextPolicy
+from agent_harness.context.summarizer import ExtractiveSummarizer
+from agent_harness.context.tokenizer import HeuristicTokenEstimator
 from agent_harness.models.base import ModelProvider
 from agent_harness.models.ollama import OllamaProvider
 from agent_harness.runtime.agent import AgentRuntime
@@ -33,6 +40,27 @@ async def run(
 ) -> None:
 
     settings = Settings()
+
+    artifact_store = LocalArtifactStore(root=Path(settings.artifact_root))
+
+    context_policy = ContextPolicy(
+        context_window=settings.context_window,
+        reserved_output_tokens=(settings.context_output_reserve),
+        safety_margin_tokens=(settings.context_safety_margin),
+        max_tool_output_bytes=(settings.max_tool_output_bytes),
+        min_recent_groups=1,
+        summary_max_chars=2000,
+    )
+
+    context_engine = ContextEngine(
+        policy=context_policy,
+        estimator=HeuristicTokenEstimator(),
+        compactor=ToolOutputCompactor(
+            store=artifact_store,
+            max_output_bytes=(context_policy.max_tool_output_bytes),
+        ),
+        summarizer=ExtractiveSummarizer(),
+    )
 
     registry = ToolRegistry()
 
@@ -65,6 +93,7 @@ async def run(
             client=client,
             model=settings.model_name,
             think=think,
+            context_window=settings.context_window,
         )
 
         runtime = AgentRuntime(
@@ -72,6 +101,7 @@ async def run(
             registry=registry,
             executor=executor,
             event_sink=LoggingEventSink(),
+            context_engine=context_engine,
         )
 
         budget = ExecutionBudget(

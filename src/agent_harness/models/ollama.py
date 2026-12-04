@@ -72,11 +72,13 @@ class OllamaProvider:
         client: httpx.AsyncClient,
         model: str,
         think: bool | None = None,
+        context_window: int | None = None,
     ) -> None:
 
         self._client = client
         self._model = model
         self._think = think
+        self._context_window = context_window
 
     async def generate(
         self,
@@ -139,6 +141,9 @@ class OllamaProvider:
                 "num_predict": request.max_tokens,
             },
         }
+
+        if self._context_window is not None:
+            payload["options"]["num_ctx"] = self._context_window
 
         if self._think is not None:
             payload["think"] = self._think
