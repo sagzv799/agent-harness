@@ -1,0 +1,19 @@
+# Minimal SearXNG settings for running agent-harness web search locally.
+# Everything not listed here uses SearXNG's defaults.
+# The secret key is passed in with the SEARXNG_SECRET environment variable
+# (see the README), so no secret is stored in this file.
+
+use_default_settings: true
+
+server:
+  # Local-only instance: no bot protection needed, and it would block the
+  # harness's automated requests.
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 1
+  # JSON output is off by default; the harness needs it.
+  formats:
+    - html
+    - json

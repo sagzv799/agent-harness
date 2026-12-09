@@ -4,6 +4,13 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from agent_harness.tools.web_search import (
+    DISABLED,
+    PROVIDERS,
+    ProviderOptions,
+    WebSearchConfig,
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -48,14 +55,71 @@ class Settings(BaseSettings):
 
     artifact_root: str = ".artifacts"
 
+    web_search_provider: str = "searxng"
+
+    web_search_url: str | None = None
+
     web_search_api_key: SecretStr | None = None
 
     web_search_timeout: float = Field(default=10.0, gt=0)
 
-    @field_validator("web_search_api_key", mode="before")
+    web_search_max_results: int = 10
+
+    web_search_default_results: int = 5
+
+    web_search_max_query_chars: int = 400
+
+    web_search_max_title_chars: int = 200
+
+    web_search_max_snippet_chars: int = 500
+
+    @property
+    def web_search_enabled(self) -> bool:
+        return self.web_search_provider != DISABLED
+
+    def web_search_options(self) -> ProviderOptions:
+        """Build and validate everything a search provider needs."""
+
+        return ProviderOptions(
+            config=WebSearchConfig(
+                max_results=self.web_search_max_results,
+                default_results=self.web_search_default_results,
+                max_query_chars=self.web_search_max_query_chars,
+                max_title_chars=self.web_search_max_title_chars,
+                max_snippet_chars=self.web_search_max_snippet_chars,
+            ),
+            url=self.web_search_url,
+            api_key=(
+                self.web_search_api_key.get_secret_value()
+                if self.web_search_api_key is not None
+                else None
+            ),
+        )
+
+    @field_validator("web_search_api_key", "web_search_url", mode="before")
     @classmethod
-    def _empty_key_is_unset(cls, value: object) -> object:
+    def _empty_is_unset(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
+
+        return value
+
+    @field_validator("web_search_provider")
+    @classmethod
+    def _known_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+
+        if value != DISABLED and value not in PROVIDERS:
+            choices = ", ".join([*PROVIDERS, DISABLED])
+
+            raise ValueError(f"Unknown web search provider; choose one of: {choices}")
+
+        return value
+
+    @field_validator("web_search_url")
+    @classmethod
+    def _http_url(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith(("https://", "http://")):
+            raise ValueError("Web search URL must start with https:// or http://")
 
         return value
