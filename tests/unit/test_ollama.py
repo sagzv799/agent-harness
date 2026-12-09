@@ -9,7 +9,7 @@ from agent_harness.models.errors import (
     ModelTimeoutError,
     ModelUnavailableError,
 )
-from agent_harness.models.ollama import OllamaProvider
+from agent_harness.models.ollama import OllamaProvider, split_reasoning
 from agent_harness.models.schemas import (
     Message,
     ModelRequest,
@@ -168,3 +168,73 @@ async def test_invalid_response(
 
         with pytest.raises(ModelResponseError):
             await provider.generate(model_request)
+
+
+# --- reasoning that leaks into the answer -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content, thinking, expected_content, expected_thinking",
+    [
+        # qwen3 with thinking off: reasoning, then </think>, then the answer
+        (
+            "Okay, let's see.\nWait, 2+2.\n</think>\n\nThe answer is 4.",
+            None,
+            "The answer is 4.",
+            "Okay, let's see.\nWait, 2+2.",
+        ),
+        # fully tagged reasoning block
+        ("<think>\nplan\n</think>\nDone.", None, "Done.", "plan"),
+        # existing thinking field is kept and the leaked part appended
+        ("more reasoning</think>Answer", "first", "Answer", "first\n\nmore reasoning"),
+        # empty reasoning before the tag
+        ("<think></think>\nAnswer", None, "Answer", None),
+        # no closing tag: unchanged (includes truncated output)
+        ("Plain answer.", None, "Plain answer.", None),
+        (
+            "<think>still thinking when cut off",
+            None,
+            "<think>still thinking when cut off",
+            None,
+        ),
+        ("Answer", "separate thinking", "Answer", "separate thinking"),
+    ],
+)
+def test_split_reasoning(
+    content: str,
+    thinking: str | None,
+    expected_content: str,
+    expected_thinking: str | None,
+) -> None:
+
+    assert split_reasoning(content, thinking) == (expected_content, expected_thinking)
+
+
+async def test_leaked_reasoning_is_moved_to_thinking(
+    model_request: ModelRequest,
+) -> None:
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3:4b",
+                "message": {
+                    "role": "assistant",
+                    "content": "Let me think about this.\n</think>\n\nFinal answer.",
+                },
+                "done": True,
+                "done_reason": "stop",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="http://test",
+    ) as client:
+        response = await OllamaProvider(client=client, model="qwen3:4b").generate(
+            model_request
+        )
+
+    assert response.message.content == "Final answer."
+    assert response.message.thinking == "Let me think about this."
