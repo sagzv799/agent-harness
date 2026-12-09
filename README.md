@@ -363,11 +363,15 @@ usage counters and duration.
 | `--max-iterations`          | `10`     | Maximum model calls per run                    |
 | `--max-tokens`              | `20000`  | Maximum input + output tokens across the run   |
 | `--max-seconds`             | `180`    | Wall-clock limit for the whole run             |
+| `--max-output-tokens`       | `HARNESS_MAX_OUTPUT_TOKENS` (6144) | Most tokens per model call, reasoning included |
 
 The CLI also fixes the remaining budget limits at 20 tool calls, 3 identical
 tool calls (same name and arguments), and 3 consecutive tool failures. Each
-model call asks for at most 2,048 output tokens, or fewer if the token budget
-or `HARNESS_CONTEXT_OUTPUT_RESERVE` is lower. Context window settings are in
+model call asks for at most `HARNESS_MAX_OUTPUT_TOKENS` (6,144) output
+tokens, or fewer if the token budget or `HARNESS_CONTEXT_OUTPUT_RESERVE` is
+lower. Reasoning models such as `qwen3:4b` spend part of that on thinking
+before they answer, so with a much smaller limit they can run out mid-answer
+and the run fails as `invalid_model_response` (`output_truncated`). Context window settings are in
 [Configuration](#configuration).
 
 ## Configuration
@@ -388,8 +392,9 @@ cp .env.example .env
 | `HARNESS_WRITE_TIMEOUT`   | `10.0`                   | Seconds to send the request           |
 | `HARNESS_POOL_TIMEOUT`    | `5.0`                    | Seconds to wait for a free connection |
 | `HARNESS_MAX_CONNECTIONS` | `20`                     | Connection pool size                  |
-| `HARNESS_CONTEXT_WINDOW`  | `8192`                   | Model context window in tokens (min 512); also sent to Ollama as `num_ctx` |
-| `HARNESS_CONTEXT_OUTPUT_RESERVE` | `2048`            | Most tokens kept free for the model's reply |
+| `HARNESS_CONTEXT_WINDOW`  | `16384`                  | Model context window in tokens (min 512); also sent to Ollama as `num_ctx` |
+| `HARNESS_CONTEXT_OUTPUT_RESERVE` | `6144`            | Most tokens kept free for the model's reply; reserve + safety margin must be smaller than the window |
+| `HARNESS_MAX_OUTPUT_TOKENS` | `6144`                 | Most tokens the model may generate per call, reasoning included (CLI: `--max-output-tokens`) |
 | `HARNESS_CONTEXT_SAFETY_MARGIN`  | `256`             | Extra tokens left free to absorb estimate error |
 | `HARNESS_MAX_TOOL_OUTPUT_BYTES`  | `4096`            | Tool outputs larger than this (min 512) are compacted when context is tight |
 | `HARNESS_ARTIFACT_ROOT`   | `.artifacts`             | Folder where compacted tool outputs are stored |
@@ -624,7 +629,10 @@ timeouts, connection pooling and lifecycle (`async with`), and tests can pass a
 client backed by `httpx.MockTransport`. It also accepts an optional `think`
 flag for models that support Ollama's thinking mode (the model's reasoning is
 kept on `Message.thinking`), and an optional `context_window`, sent to Ollama
-as `num_ctx`.
+as `num_ctx`. Some reasoning models, such as `qwen3` with thinking off, still
+write their reasoning into the answer and end it with `</think>`; the provider
+moves everything up to that tag into `Message.thinking`, so the answer holds
+only the reply.
 
 The context engine is built the same way: `ContextEngine` receives its
 policy, `TokenEstimator`, `ToolOutputCompactor` (which receives an

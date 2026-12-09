@@ -45,6 +45,7 @@ async def run(
     max_iterations: int,
     max_tokens: int,
     max_seconds: float,
+    max_output_tokens: int | None = None,
 ) -> None:
 
     settings = Settings()
@@ -141,6 +142,11 @@ async def run(
             executor=executor,
             event_sink=LoggingEventSink(),
             context_engine=context_engine,
+            max_output_tokens_per_inference=(
+                max_output_tokens
+                if max_output_tokens is not None
+                else settings.max_output_tokens
+            ),
         )
 
         budget = ExecutionBudget(
@@ -208,6 +214,13 @@ def main() -> None:
         default=180.0,
     )
 
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=None,
+        help="Most tokens per model call (default: HARNESS_MAX_OUTPUT_TOKENS)",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -218,6 +231,7 @@ def main() -> None:
                 max_iterations=args.max_iterations,
                 max_tokens=args.max_tokens,
                 max_seconds=args.max_seconds,
+                max_output_tokens=args.max_output_tokens,
             )
         )
 

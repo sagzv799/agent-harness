@@ -66,6 +66,37 @@ def _ns_to_seconds(value: int) -> float:
     return value / 1_000_000_000
 
 
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+
+
+def split_reasoning(
+    content: str,
+    thinking: str | None,
+) -> tuple[str, str | None]:
+    """Move reasoning that leaked into the answer over to the thinking field.
+
+    Some reasoning models (qwen3 with thinking off, for example) write their
+    reasoning into the answer, ending it with a </think> tag. Everything up to
+    the last </think> is reasoning; only the text after it is the answer.
+    Content without a closing tag is returned unchanged.
+    """
+
+    reasoning, separator, answer = content.rpartition(THINK_CLOSE)
+
+    if not separator:
+        return content, thinking
+
+    reasoning = reasoning.strip()
+
+    if reasoning.startswith(THINK_OPEN):
+        reasoning = reasoning[len(THINK_OPEN) :].strip()
+
+    parts = [part for part in (thinking, reasoning) if part and part.strip()]
+
+    return answer.strip(), "\n\n".join(parts) if parts else None
+
+
 class OllamaProvider:
     def __init__(
         self,
@@ -208,10 +239,15 @@ class OllamaProvider:
             for call in raw.message.tool_calls
         ]
 
+        content, thinking = split_reasoning(
+            raw.message.content,
+            raw.message.thinking,
+        )
+
         message = Message(
             role=Role.ASSISTANT,
-            content=raw.message.content,
-            thinking=raw.message.thinking,
+            content=content,
+            thinking=thinking,
             tool_calls=tool_calls,
         )
 

@@ -1,4 +1,6 @@
-from pydantic import Field, SecretStr, field_validator
+from typing import Self
+
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
@@ -34,12 +36,19 @@ class Settings(BaseSettings):
     max_connections: int = Field(default=20, gt=0)
 
     context_window: int = Field(
-        default=8192,
+        default=16384,
         ge=512,
     )
 
     context_output_reserve: int = Field(
-        default=2048,
+        default=6144,
+        gt=0,
+    )
+
+    # Most tokens the model may generate in one call, including any
+    # reasoning. Reasoning models such as qwen3 need several thousand.
+    max_output_tokens: int = Field(
+        default=6144,
         gt=0,
     )
 
@@ -123,3 +132,16 @@ class Settings(BaseSettings):
             raise ValueError("Web search URL must start with https:// or http://")
 
         return value
+
+    @model_validator(mode="after")
+    def _output_fits_in_window(self) -> Self:
+        if (
+            self.context_output_reserve + self.context_safety_margin
+            >= self.context_window
+        ):
+            raise ValueError(
+                "HARNESS_CONTEXT_OUTPUT_RESERVE plus HARNESS_CONTEXT_SAFETY_MARGIN "
+                "must be smaller than HARNESS_CONTEXT_WINDOW"
+            )
+
+        return self
