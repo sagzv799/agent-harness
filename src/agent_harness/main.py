@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import httpx
@@ -29,6 +30,13 @@ from agent_harness.tools.inventory import (
     register_inventory_tools,
 )
 from agent_harness.tools.registry import ToolRegistry
+from agent_harness.tools.web_search import (
+    WEB_SEARCH_PERMISSION,
+    BraveSearchBackend,
+    register_web_search_tools,
+)
+
+logger = logging.getLogger(__name__)
 
 
 async def run(
@@ -67,6 +75,8 @@ async def run(
     register_calculator_tools(registry)
     register_inventory_tools(registry)
 
+    permissions = {"inventory:read"}
+
     executor = ToolExecutor(registry)
 
     timeout = httpx.Timeout(
@@ -84,11 +94,34 @@ async def run(
         ),
     )
 
-    async with httpx.AsyncClient(
-        base_url=settings.ollama_base_url,
-        timeout=timeout,
-        limits=limits,
-    ) as client:
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(
+                base_url=settings.ollama_base_url,
+                timeout=timeout,
+                limits=limits,
+            )
+        )
+
+        if settings.web_search_api_key is not None:
+            search_client = await stack.enter_async_context(
+                httpx.AsyncClient(timeout=settings.web_search_timeout)
+            )
+
+            register_web_search_tools(
+                registry,
+                BraveSearchBackend(
+                    client=search_client,
+                    api_key=settings.web_search_api_key.get_secret_value(),
+                ),
+                timeout_seconds=settings.web_search_timeout,
+            )
+
+            permissions.add(WEB_SEARCH_PERMISSION)
+
+        else:
+            logger.info("Web search disabled: HARNESS_WEB_SEARCH_API_KEY is not set")
+
         provider: ModelProvider = OllamaProvider(
             client=client,
             model=settings.model_name,
@@ -116,11 +149,7 @@ async def run(
         result = await runtime.run(
             task=task,
             user_id="local-developer",
-            permissions=frozenset(
-                {
-                    "inventory:read",
-                }
-            ),
+            permissions=frozenset(permissions),
             budget=budget,
         )
 
