@@ -6,7 +6,7 @@ tools, against pluggable model providers. It ships with an
 runtime with a state machine, budgets and execution events, a context engine
 that keeps each request inside the model's context window, a tool registry
 and a sandboxed tool executor, and a few example tools (calculator,
-inventory lookup, and an optional web search).
+inventory lookup, and web search with pluggable providers).
 
 ## Highlights
 
@@ -65,11 +65,15 @@ flowchart TB
         Executor["ToolExecutor<br/><code>executor.py</code><br/>permission · validation · timeout · result checks"]
         Calc["Calculator tools<br/><code>calculator.py</code><br/>multiply · divide · percent_change"]
         Inv["Inventory tool<br/><code>inventory.py</code><br/>get_inventory (needs inventory:read)"]
-        Search["Web search tool<br/><code>web_search.py</code><br/>web_search (needs web:search)"]
-        SearchBackend{{"WebSearchBackend protocol<br/>BraveSearchBackend"}}
+        Search["Web search tool<br/><code>web_search/base.py</code><br/>web_search (needs web:search)"]
+        SearchBackend{{"WebSearchBackend protocol"}}
+        Providers["Provider registry<br/><code>web_search/providers.py</code><br/>HARNESS_WEB_SEARCH_PROVIDER"]
+        SearXNGB["SearXNGBackend<br/><code>searxng.py</code> (default)"]
+        BraveB["BraveSearchBackend<br/><code>brave.py</code>"]
     end
 
-    Brave[("Brave Search API<br/>api.search.brave.com")]
+    SearXNG[("SearXNG container<br/>localhost:8888 (free)")]
+    Brave[("Brave Search API<br/>(API key)")]
 
     subgraph Models["models/"]
         Protocol{{"ModelProvider protocol<br/><code>base.py</code><br/>async generate(ModelRequest) → ModelResponse"}}
@@ -86,9 +90,15 @@ flowchart TB
     CLI -- "registers tools" --> Registry
     Calc -. "register_calculator_tools" .-> Registry
     Inv -. "register_inventory_tools" .-> Registry
-    Search -. "register_web_search_tools<br/>(only when an API key is set)" .-> Registry
-    CLI -- "creates & injects<br/>(own httpx client)" --> SearchBackend
-    Search -- "searches via" --> SearchBackend --> Brave
+    Search -. "register_web_search_tools<br/>(unless provider is none)" .-> Registry
+    CLI -- "create_backend(provider)<br/>own httpx client" --> Providers
+    Providers -- "builds" --> SearchBackend
+    CLI -- "injects backend" --> Search
+    Search -- "searches via" --> SearchBackend
+    SearXNGB -. implements .-> SearchBackend
+    BraveB -. implements .-> SearchBackend
+    SearXNGB --> SearXNG
+    BraveB --> Brave
     CLI -- "injects registry" --> Executor
     CLI -- "creates & injects" --> HTTP
     CLI -- "creates & injects" --> Ollama
@@ -383,8 +393,7 @@ cp .env.example .env
 | `HARNESS_CONTEXT_SAFETY_MARGIN`  | `256`             | Extra tokens left free to absorb estimate error |
 | `HARNESS_MAX_TOOL_OUTPUT_BYTES`  | `4096`            | Tool outputs larger than this (min 512) are compacted when context is tight |
 | `HARNESS_ARTIFACT_ROOT`   | `.artifacts`             | Folder where compacted tool outputs are stored |
-| `HARNESS_WEB_SEARCH_API_KEY` | not set               | Brave Search API key; turns on the `web_search` tool when set |
-| `HARNESS_WEB_SEARCH_TIMEOUT` | `10.0`                | Seconds allowed for each web search   |
+| `HARNESS_WEB_SEARCH_*`    | see [Web search](#web-search) | Search provider, endpoint, key and limits |
 
 `.env` is git-ignored; keep real values there and only commit `.env.example`.
 
@@ -425,37 +434,124 @@ Any class with an `emit(event)` method can be used instead.
 | `divide`         | `numerator`, `denominator`| none             | 2 s     |
 | `percent_change` | `old_value`, `new_value`  | none             | 2 s     |
 | `get_inventory`  | `sku` (1–50 chars)        | `inventory:read` | 5 s     |
-| `web_search`     | `query` (1–400 chars), `max_results` (1–10, default 5) | `web:search` | 10 s (configurable) |
+| `web_search`     | `query` (1–400 chars), `max_results` (1–10, default 5); limits configurable | `web:search` | 10 s (configurable) |
 
 `get_inventory` reads from a small in-memory table that stands in for a
 database.
 
 ### Web search
 
-`web_search` is off unless `HARNESS_WEB_SEARCH_API_KEY` is set to a
-[Brave Search API](https://api.search.brave.com) key (the free plan works).
-When it's set, the CLI registers the tool and grants the `web:search`
-permission; when it isn't, the model never sees the tool.
+`web_search` gives the model titles, URLs and snippets from a web search. The
+search service behind it is a **provider** you choose in `.env`, so you can
+switch services, or add new ones, without changing the agent.
+
+| Provider  | Cost | Needs | Notes |
+| --------- | ---- | ----- | ----- |
+| `searxng` (default) | Free | A SearXNG container you run (one command, below) | Open-source metasearch; queries Google, Bing, DuckDuckGo and others for you. No API key. |
+| `brave`   | Paid; monthly credit, card required | `HARNESS_WEB_SEARCH_API_KEY` | Hosted search with its own index. Check the [Brave dashboard](https://api-dashboard.search.brave.com) for current pricing. |
+| `none`    | | | Turns web search off; the model never sees the tool. |
+
+When a provider is set, the CLI registers the tool and grants the
+`web:search` permission. A provider that needs a key fails at startup if the
+key is missing.
+
+#### Run SearXNG locally (free)
+
+Start a SearXNG container with the settings in
+[`docker/searxng/settings.yml`](docker/searxng/settings.yml), which turn on
+JSON output (off by default in SearXNG) and turn off its bot limiter (not
+needed for a local instance). It listens only on `localhost`, and the secret
+key is generated on the spot rather than stored in the repo:
 
 ```bash
-echo 'HARNESS_WEB_SEARCH_API_KEY=your-key' >> .env
+docker run -d --name searxng -p 127.0.0.1:8888:8080 -e SEARXNG_SECRET="$(openssl rand -hex 32)" -v "$PWD/docker/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
 ```
+
+That's all: `searxng` is the default provider and
+`http://localhost:8888/search` its default URL. Ask the agent something that
+needs the web:
 
 ```bash
 uv run agent-harness "Search the web for the latest Python release and summarize it."
 ```
 
-The tool returns `{query, results: [{title, url, snippet}]}`. Titles and
-snippets have HTML stripped and are capped at 200 and 500 characters, and
-results without an `http(s)` URL are dropped. It only searches: it doesn't
-open result pages. Search results are untrusted web content, and the tool
-description and system prompt both tell the model to treat them as data, not
-instructions. The API key is held as a secret setting and never appears in
-logs, events or error messages.
+Stop it later with `docker stop searxng`, and start it again with
+`docker start searxng`. If SearXNG isn't running, each search fails as a tool
+error that the model sees; the run itself carries on.
 
-Other search services can be added by implementing the `WebSearchBackend`
-protocol (`async search(query, max_results) -> list[SearchResult]`) and
-passing that to `register_web_search_tools()`.
+#### Switch to Brave
+
+1. Sign up at the [Brave Search API dashboard](https://api-dashboard.search.brave.com),
+   choose a plan, then open **API Keys** and click **Add API Key**.
+2. In `.env` (git-ignored):
+
+```
+HARNESS_WEB_SEARCH_PROVIDER=brave
+HARNESS_WEB_SEARCH_API_KEY=your-key
+```
+
+No code changes are needed. The key is held as a secret setting and never
+appears in logs, events or error messages.
+
+#### Results and limits
+
+The tool returns `{query, results: [{title, url, snippet}]}`, the same shape
+for every provider. Titles and snippets have HTML stripped and are
+length-capped, duplicate URLs and results without an `http(s)` URL are
+dropped, and errors never include the response body. It only searches: it
+doesn't open result pages. Search results are untrusted web content, and the
+tool description and system prompt both tell the model to treat them as data,
+not instructions.
+
+These settings work with any provider:
+
+| Variable                                 | Default | Description |
+| ---------------------------------------- | ------- | ----------- |
+| `HARNESS_WEB_SEARCH_PROVIDER`            | `searxng` | `searxng`, `brave` or `none` |
+| `HARNESS_WEB_SEARCH_URL`                 | provider's default | Search endpoint, such as your SearXNG address or a proxy; must be `http(s)` |
+| `HARNESS_WEB_SEARCH_API_KEY`             | not set | Key for providers that need one (`brave`) |
+| `HARNESS_WEB_SEARCH_TIMEOUT`             | `10.0`  | Seconds allowed for each search |
+| `HARNESS_WEB_SEARCH_MAX_RESULTS`         | `10`    | Most results the model may ask for (1–20) |
+| `HARNESS_WEB_SEARCH_DEFAULT_RESULTS`     | `5`     | Results returned when the model doesn't say; must be ≤ the max |
+| `HARNESS_WEB_SEARCH_MAX_QUERY_CHARS`     | `400`   | Longest query accepted (1–400) |
+| `HARNESS_WEB_SEARCH_MAX_TITLE_CHARS`     | `200`   | Title length cap (min 10) |
+| `HARNESS_WEB_SEARCH_MAX_SNIPPET_CHARS`   | `500`   | Snippet length cap (min 10) |
+
+The tool's argument schema is built from the limits, so the model sees the
+real values, and an invalid combination stops the CLI at startup with a
+validation error. The `web:search` permission name is fixed in code on
+purpose, because the CLI grants it by that name.
+
+#### Adding a search provider
+
+Every provider implements one protocol, in `tools/web_search/base.py`:
+
+```python
+class WebSearchBackend(Protocol):
+    async def search(self, query: str, max_results: int) -> list[SearchResult]: ...
+```
+
+To add one (Tavily, say):
+
+1. Create `tools/web_search/tavily.py` with a `TavilyBackend` class that has
+   that `search()` method. The helpers `get_json()` (HTTP with safe error
+   messages) and `to_result()` (cleanup and length caps) in `base.py` do most
+   of the work.
+2. Add a factory to `PROVIDERS` in `tools/web_search/providers.py`:
+
+```python
+def _tavily(client: httpx.AsyncClient, options: ProviderOptions) -> WebSearchBackend:
+    return TavilyBackend(client=client, api_key=options.api_key, config=options.config)
+
+
+PROVIDERS = {"searxng": _searxng, "brave": _brave, "tavily": _tavily}
+```
+
+3. Set `HARNESS_WEB_SEARCH_PROVIDER=tavily` in `.env`.
+
+The tool, runtime, settings and `main.py` don't change. In your own code or
+tests you can also skip the registry and pass any object with that `search()`
+method straight to `register_web_search_tools(registry, backend)`.
 
 ### Adding a tool
 
@@ -628,9 +724,14 @@ src/agent_harness/
     ├── schemas.py       # ToolArguments, ToolExecutionContext, ToolResult, ToolError
     ├── calculator.py    # multiply, divide, percent_change
     ├── inventory.py     # get_inventory
-    ├── web_search.py    # web_search, WebSearchBackend protocol, BraveSearchBackend
+    ├── web_search/
+    │   ├── base.py      # web_search tool, WebSearchBackend protocol, config, shared helpers
+    │   ├── providers.py # Provider registry: name → backend factory
+    │   ├── searxng.py   # SearXNGBackend (default, free, self-hosted)
+    │   └── brave.py     # BraveSearchBackend (API key)
     └── artifact_reader.py # ArtifactReader: paged reads from the artifact store (not registered as a tool yet)
 tests/unit/              # Runtime, budgets, state, context, provider, tools and schema tests
+docker/searxng/settings.yml  # Local SearXNG config for the default web search provider
 ```
 
 ## Development

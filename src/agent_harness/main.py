@@ -32,7 +32,7 @@ from agent_harness.tools.inventory import (
 from agent_harness.tools.registry import ToolRegistry
 from agent_harness.tools.web_search import (
     WEB_SEARCH_PERMISSION,
-    BraveSearchBackend,
+    create_backend,
     register_web_search_tools,
 )
 
@@ -103,24 +103,30 @@ async def run(
             )
         )
 
-        if settings.web_search_api_key is not None:
+        if settings.web_search_enabled:
+            search_options = settings.web_search_options()
+
             search_client = await stack.enter_async_context(
                 httpx.AsyncClient(timeout=settings.web_search_timeout)
             )
 
             register_web_search_tools(
                 registry,
-                BraveSearchBackend(
-                    client=search_client,
-                    api_key=settings.web_search_api_key.get_secret_value(),
+                create_backend(
+                    settings.web_search_provider,
+                    search_client,
+                    search_options,
                 ),
+                config=search_options.config,
                 timeout_seconds=settings.web_search_timeout,
             )
 
             permissions.add(WEB_SEARCH_PERMISSION)
 
+            logger.info("Web search enabled: %s", settings.web_search_provider)
+
         else:
-            logger.info("Web search disabled: HARNESS_WEB_SEARCH_API_KEY is not set")
+            logger.info("Web search disabled: HARNESS_WEB_SEARCH_PROVIDER=none")
 
         provider: ModelProvider = OllamaProvider(
             client=client,
