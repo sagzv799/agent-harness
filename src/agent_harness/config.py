@@ -1,4 +1,4 @@
-from pydantic import Field
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
@@ -47,3 +47,15 @@ class Settings(BaseSettings):
     )
 
     artifact_root: str = ".artifacts"
+
+    web_search_api_key: SecretStr | None = None
+
+    web_search_timeout: float = Field(default=10.0, gt=0)
+
+    @field_validator("web_search_api_key", mode="before")
+    @classmethod
+    def _empty_key_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+
+        return value

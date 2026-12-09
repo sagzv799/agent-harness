@@ -5,8 +5,8 @@ tools, against pluggable model providers. It ships with an
 [Ollama](https://ollama.com) provider for running local models, an agent
 runtime with a state machine, budgets and execution events, a context engine
 that keeps each request inside the model's context window, a tool registry
-and a sandboxed tool executor, and a few example tools (calculator and
-inventory lookup).
+and a sandboxed tool executor, and a few example tools (calculator,
+inventory lookup, and an optional web search).
 
 ## Highlights
 
@@ -65,7 +65,11 @@ flowchart TB
         Executor["ToolExecutor<br/><code>executor.py</code><br/>permission · validation · timeout · result checks"]
         Calc["Calculator tools<br/><code>calculator.py</code><br/>multiply · divide · percent_change"]
         Inv["Inventory tool<br/><code>inventory.py</code><br/>get_inventory (needs inventory:read)"]
+        Search["Web search tool<br/><code>web_search.py</code><br/>web_search (needs web:search)"]
+        SearchBackend{{"WebSearchBackend protocol<br/>BraveSearchBackend"}}
     end
+
+    Brave[("Brave Search API<br/>api.search.brave.com")]
 
     subgraph Models["models/"]
         Protocol{{"ModelProvider protocol<br/><code>base.py</code><br/>async generate(ModelRequest) → ModelResponse"}}
@@ -82,6 +86,9 @@ flowchart TB
     CLI -- "registers tools" --> Registry
     Calc -. "register_calculator_tools" .-> Registry
     Inv -. "register_inventory_tools" .-> Registry
+    Search -. "register_web_search_tools<br/>(only when an API key is set)" .-> Registry
+    CLI -- "creates & injects<br/>(own httpx client)" --> SearchBackend
+    Search -- "searches via" --> SearchBackend --> Brave
     CLI -- "injects registry" --> Executor
     CLI -- "creates & injects" --> HTTP
     CLI -- "creates & injects" --> Ollama
@@ -376,6 +383,8 @@ cp .env.example .env
 | `HARNESS_CONTEXT_SAFETY_MARGIN`  | `256`             | Extra tokens left free to absorb estimate error |
 | `HARNESS_MAX_TOOL_OUTPUT_BYTES`  | `4096`            | Tool outputs larger than this (min 512) are compacted when context is tight |
 | `HARNESS_ARTIFACT_ROOT`   | `.artifacts`             | Folder where compacted tool outputs are stored |
+| `HARNESS_WEB_SEARCH_API_KEY` | not set               | Brave Search API key; turns on the `web_search` tool when set |
+| `HARNESS_WEB_SEARCH_TIMEOUT` | `10.0`                | Seconds allowed for each web search   |
 
 `.env` is git-ignored; keep real values there and only commit `.env.example`.
 
@@ -416,9 +425,37 @@ Any class with an `emit(event)` method can be used instead.
 | `divide`         | `numerator`, `denominator`| none             | 2 s     |
 | `percent_change` | `old_value`, `new_value`  | none             | 2 s     |
 | `get_inventory`  | `sku` (1–50 chars)        | `inventory:read` | 5 s     |
+| `web_search`     | `query` (1–400 chars), `max_results` (1–10, default 5) | `web:search` | 10 s (configurable) |
 
 `get_inventory` reads from a small in-memory table that stands in for a
 database.
+
+### Web search
+
+`web_search` is off unless `HARNESS_WEB_SEARCH_API_KEY` is set to a
+[Brave Search API](https://api.search.brave.com) key (the free plan works).
+When it's set, the CLI registers the tool and grants the `web:search`
+permission; when it isn't, the model never sees the tool.
+
+```bash
+echo 'HARNESS_WEB_SEARCH_API_KEY=your-key' >> .env
+```
+
+```bash
+uv run agent-harness "Search the web for the latest Python release and summarize it."
+```
+
+The tool returns `{query, results: [{title, url, snippet}]}`. Titles and
+snippets have HTML stripped and are capped at 200 and 500 characters, and
+results without an `http(s)` URL are dropped. It only searches: it doesn't
+open result pages. Search results are untrusted web content, and the tool
+description and system prompt both tell the model to treat them as data, not
+instructions. The API key is held as a secret setting and never appears in
+logs, events or error messages.
+
+Other search services can be added by implementing the `WebSearchBackend`
+protocol (`async search(query, max_results) -> list[SearchResult]`) and
+passing that to `register_web_search_tools()`.
 
 ### Adding a tool
 
@@ -591,6 +628,7 @@ src/agent_harness/
     ├── schemas.py       # ToolArguments, ToolExecutionContext, ToolResult, ToolError
     ├── calculator.py    # multiply, divide, percent_change
     ├── inventory.py     # get_inventory
+    ├── web_search.py    # web_search, WebSearchBackend protocol, BraveSearchBackend
     └── artifact_reader.py # ArtifactReader: paged reads from the artifact store (not registered as a tool yet)
 tests/unit/              # Runtime, budgets, state, context, provider, tools and schema tests
 ```
