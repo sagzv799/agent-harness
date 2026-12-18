@@ -42,110 +42,50 @@ inventory lookup, and web search with pluggable providers).
 
 ```mermaid
 flowchart TB
-    Browser(["Browser<br/>chat page"])
-    Entry["Entry point<br/><code>main.py</code><br/>agent-harness &quot;task&quot; · agent-harness serve"]
-    Boot["Composition root<br/><code>bootstrap.py</code><br/>open_harness() → Harness<br/>builds and injects every dependency"]
-    Settings["Settings<br/><code>config.py</code><br/>HARNESS_* env / .env"]
+    CLI["🖥️ CLI<br/><code>agent-harness</code><br/>one task, logs each step"]
+    UI["🌐 Web UI<br/><code>agent-harness serve</code><br/>chat with live steps"]
 
-    subgraph Server["server/ (web UI)"]
-        App["FastAPI app<br/><code>app.py</code><br/>chat API · host and origin checks"]
-        Conv["ConversationStore<br/><code>conversations.py</code><br/>history of completed turns"]
-        QSink["QueueEventSink<br/><code>streaming.py</code><br/>run events → server-sent events"]
-        Page["Chat page<br/><code>static/</code>"]
-    end
+    Boot["🧩 Harness<br/><code>bootstrap.py</code><br/>builds every part once<br/>and injects it"]
 
-    subgraph Runtime["runtime/"]
-        AgentRuntime["AgentRuntime<br/><code>agent.py</code><br/>model ⇄ tools loop, optional history"]
-        Budget["BudgetController<br/><code>budgets.py</code><br/>iterations · tool calls · tokens · time · repeats · failures"]
-        RunSchemas["Run schemas<br/><code>schemas.py</code><br/>AgentRun · AgentState · ExecutionBudget · AgentRunResult"]
-        Publisher["RunEventPublisher<br/><code>events.py</code><br/>sequenced ExecutionEvents"]
-        Sink{{"EventSink protocol<br/>LoggingEventSink · InMemoryEventSink"}}
-    end
+    RT["🔁 Agent runtime<br/><code>runtime/</code><br/>loops model ⇄ tools<br/>until there is an answer<br/>⏱️ budgets and run states<br/>📣 an event for every step"]
 
-    subgraph Context["context/"]
-        Engine["ContextEngine<br/><code>engine.py</code><br/>fits each request into the context window"]
-        Grouping["Message grouping<br/><code>grouping.py</code><br/>pins system + current question, earlier turns dropped first"]
-        Estimator{{"TokenEstimator protocol<br/><code>tokenizer.py</code><br/>HeuristicTokenEstimator"}}
-        Compactor["ToolOutputCompactor<br/><code>compaction.py</code><br/>large tool output → preview + artifact ID"]
-        Store{{"ArtifactStore protocol<br/><code>artifacts.py</code><br/>LocalArtifactStore (.artifacts/)"}}
-        Summarizer{{"Summarizer protocol<br/><code>summarizer.py</code><br/>ExtractiveSummarizer"}}
-    end
+    Ctx["📚 Context engine<br/><code>context/</code><br/>fits the history into<br/>the context window"]
+    Model["🧠 Model provider<br/><code>models/</code><br/>OllamaProvider"]
+    Tools["🔧 Tools<br/><code>tools/</code><br/>calculator · inventory<br/>web_search"]
 
-    subgraph Tools["tools/"]
-        Registry["ToolRegistry<br/><code>registry.py</code><br/>ToolSpec per tool, filtered by permission"]
-        Executor["ToolExecutor<br/><code>executor.py</code><br/>permission · validation · timeout · result checks"]
-        Calc["Calculator tools<br/><code>calculator.py</code><br/>multiply · divide · percent_change"]
-        Inv["Inventory tool<br/><code>inventory.py</code><br/>get_inventory (needs inventory:read)"]
-        Search["Web search tool<br/><code>web_search/base.py</code><br/>web_search (needs web:search)"]
-        SearchBackend{{"WebSearchBackend protocol"}}
-        Providers["Provider registry<br/><code>web_search/providers.py</code><br/>HARNESS_WEB_SEARCH_PROVIDER"]
-        SearXNGB["SearXNGBackend<br/><code>searxng.py</code> (default)"]
-        BraveB["BraveSearchBackend<br/><code>brave.py</code>"]
-    end
+    Ollama[("Ollama<br/>local model")]
+    Search[("SearXNG or Brave<br/>web search")]
 
-    SearXNG[("SearXNG container<br/>localhost:8888 (free)")]
-    Brave[("Brave Search API<br/>(API key)")]
+    CLI --> Boot
+    UI --> Boot
+    Boot ==> RT
+    RT -- "trim" --> Ctx
+    RT -- "ask" --> Model
+    RT -- "run tools" --> Tools
+    Model --> Ollama
+    Tools --> Search
 
-    subgraph Models["models/"]
-        Protocol{{"ModelProvider protocol<br/><code>base.py</code><br/>async generate(ModelRequest) → ModelResponse"}}
-        Ollama["OllamaProvider<br/><code>ollama.py</code>"]
-        Fake["FakeModelProvider<br/>(tests)"]
-        Future["Your provider<br/>(OpenAI, Anthropic, …)"]
-        Errors["Error types<br/><code>errors.py</code>"]
-    end
+    classDef entry fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef boot fill:#e0e7ff,stroke:#4f46e5,color:#312e81
+    classDef core fill:#ede9fe,stroke:#7c3aed,color:#3b0764,stroke-width:2px
+    classDef ctx fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    classDef model fill:#fce7f3,stroke:#db2777,color:#831843
+    classDef tool fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef ext fill:#f1f5f9,stroke:#64748b,color:#1e293b,stroke-dasharray:4 3
 
-    HTTP["httpx.AsyncClient<br/>timeouts + connection pool"]
-    OllamaServer[("Ollama server<br/>/api/chat")]
-
-    Entry -- "CLI run: one task,<br/>LoggingEventSink" --> Boot
-    Entry -- "serve (127.0.0.1:8000)" --> App
-    Browser -- "messages (POST)" --> App
-    App -- "live events (SSE) + result" --> Browser
-    App -- "serves" --> Page
-    App -- "opens on startup" --> Boot
-    App -- "history in / completed turn out" --> Conv
-    App -- "harness.runtime(sink) per message,<br/>run with history" --> AgentRuntime
-    QSink -. implements .-> Sink
-
-    Boot --> Settings
-    Boot -- "registers tools" --> Registry
-    Calc -. "register_calculator_tools" .-> Registry
-    Inv -. "register_inventory_tools" .-> Registry
-    Search -. "register_web_search_tools<br/>(unless provider is none)" .-> Registry
-    Boot -- "create_backend(provider)<br/>own httpx client" --> Providers
-    Providers -- "builds" --> SearchBackend
-    Boot -- "injects backend" --> Search
-    Search -- "searches via" --> SearchBackend
-    SearXNGB -. implements .-> SearchBackend
-    BraveB -. implements .-> SearchBackend
-    SearXNGB --> SearXNG
-    BraveB --> Brave
-    Boot -- "injects registry" --> Executor
-    Boot -- "creates & injects" --> HTTP
-    Boot -- "creates & injects" --> Ollama
-    Boot -- "injects provider, registry,<br/>executor, event sink,<br/>context engine" --> AgentRuntime
-    Boot -- "ContextPolicy from settings,<br/>estimator, compactor, summarizer" --> Engine
-
-    AgentRuntime -- "prepare() before<br/>each model call" --> Engine
-    Engine --> Grouping
-    Engine --> Estimator
-    Engine --> Compactor --> Store
-    Engine --> Summarizer
-
-    AgentRuntime -- "tracks state in" --> RunSchemas
-    AgentRuntime -- "checks limits" --> Budget
-    AgentRuntime -- "publishes events" --> Publisher --> Sink
-    AgentRuntime -- "tool definitions" --> Registry
-    AgentRuntime -- "runs tool calls" --> Executor
-    AgentRuntime -- "depends only on" --> Protocol
-    Executor -- "looks up tool" --> Registry
-
-    Ollama -. implements .-> Protocol
-    Fake -. implements .-> Protocol
-    Future -. implements .-> Protocol
-    Ollama --> HTTP --> OllamaServer
-    Ollama -- "raises" --> Errors
+    class CLI,UI entry
+    class Boot boot
+    class RT core
+    class Ctx ctx
+    class Model model
+    class Tools tool
+    class Ollama,Search ext
 ```
+
+Colors stay the same in every diagram below: blue for the entry points,
+purple for the runtime, teal for the context engine, pink for the model and
+amber for tools. Green, orange and red mark success, stops and errors. For
+every file and class, see [Project layout](#project-layout).
 
 `bootstrap.py` is the only place that creates the harness's objects, and both
 entry points use it. `open_harness()` loads `Settings`, builds a
@@ -176,49 +116,54 @@ until the model answers without asking for tools, or something stops it.
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User
-    participant CLI as main.py
-    participant RT as AgentRuntime
-    participant Budget as BudgetController
-    participant Ctx as ContextEngine
-    participant Model as ModelProvider (Ollama)
-    participant Executor as ToolExecutor
-    participant Events as EventSink
+    actor You as 🙋 You
+    box rgba(2,132,199,0.12) Start
+        participant Entry as CLI or web UI
+    end
+    box rgba(124,58,237,0.12) Agent runtime
+        participant RT as AgentRuntime
+        participant Budget as Budgets
+    end
+    box rgba(13,148,136,0.12) Context
+        participant Ctx as ContextEngine
+    end
+    box rgba(219,39,119,0.12) Model
+        participant Model as Ollama model
+    end
+    box rgba(217,119,6,0.12) Tools
+        participant Exec as ToolExecutor
+    end
 
-    User->>CLI: agent-harness "task" --max-iterations ...
-    CLI->>RT: run(task, user_id, permissions, budget)
-    RT->>Events: state_changed (created → running), run_started
+    You->>Entry: a task (the web UI adds earlier turns)
+    Entry->>+RT: run(task, permissions, budget, history)
+    Note over RT,Exec: Every step also emits an event: logged by the CLI, shown live in the web UI
 
-    loop until a final answer or a stop
-        RT->>Budget: before_inference() (time, iterations, tokens left)
-        RT->>Events: state_changed (→ inferencing)
-        RT->>Ctx: prepare(full history, tools, requested output, tokens left)
-        Ctx-->>RT: messages that fit + stats (compacted, dropped, summarized)
-        RT->>Events: context_prepared, inference_started
-        RT->>Model: generate(prepared messages, allowed tool definitions)
-        Model-->>RT: assistant message + token usage
-        RT->>Budget: after_inference() (time, total tokens)
-        RT->>Events: inference_completed
-
-        alt no tool calls and non-empty answer
-            RT->>Events: state_changed (→ completed), run_terminated
-        else tool calls requested
-            RT->>Budget: before_tool_batch(calls) (tool-call cap, repeated calls)
-            RT->>Events: state_changed (→ executing_tools)
-            loop each tool call
-                RT->>Events: tool_started
-                RT->>Executor: execute(call, context)
-                Executor-->>RT: ToolResult (output or error)
-                RT->>RT: append result as a tool message
-                RT->>Events: tool_completed or tool_failed
-                RT->>Budget: check_tool_failures(), check_time()
+    loop until the model answers, or a limit stops the run
+        rect rgba(13,148,136,0.10)
+            RT->>Budget: enough time, calls and tokens left?
+            RT->>+Ctx: prepare(history, tools)
+            Ctx-->>-RT: the messages that fit the context window
+        end
+        rect rgba(219,39,119,0.10)
+            RT->>+Model: generate(messages, tool definitions)
+            Model-->>-RT: reply + token usage
+        end
+        break ✅ the reply is a final answer
+            RT-->>Entry: completed, with the answer
+        end
+        rect rgba(217,119,6,0.10)
+            RT->>Budget: tool-call cap and repeat check
+            loop 🔧 each tool call in the reply
+                RT->>+Exec: execute(call)
+                Exec-->>-RT: ToolResult: output or error
             end
-            RT->>Events: state_changed (→ running)
+            Note over RT,Exec: Results join the history, and the loop asks the model again
+            RT->>Budget: too many failures in a row?
         end
     end
 
-    RT-->>CLI: AgentRunResult (state, reason, answer, usage, duration)
-    CLI-->>User: event log + result JSON
+    RT-->>-Entry: AgentRunResult: state, reason, answer, usage
+    Entry-->>You: the answer, plus every step taken
 ```
 
 The run keeps the full history; only the copy sent to the model is trimmed,
@@ -234,30 +179,45 @@ instructions.
 
 Every run follows the transitions in `ALLOWED_TRANSITIONS`
 (`runtime/schemas.py`). `AgentRun.transition()` raises on any other move, and
-each transition is published as a `state_changed` event.
+each transition is published as a `state_changed` event. A run can also go
+straight from `created` to `failed` or `cancelled` if something goes wrong
+before it starts.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> created
-    created --> running: execute() starts
+flowchart LR
+    Created(["created"]) -- "run starts" --> Running
 
-    state active {
-        running --> inferencing: budget check passed
-        inferencing --> executing_tools: model requested tools
-        executing_tools --> running: all tool results added
-    }
+    subgraph active["Working: the agent loop"]
+        direction TB
+        Running["running"] -- "limits OK" --> Inferencing["inferencing<br/>asking the model"]
+        Inferencing -- "model asked<br/>for tools" --> Executing["executing_tools"]
+        Executing -- "results added" --> Running
+    end
 
-    inferencing --> completed: non-empty final answer
-    active --> stopped: budget, time limit or context won't fit
-    active --> failed: model, response, conversation, artifact or internal error
-    active --> cancelled: task cancelled
-    created --> failed
-    created --> cancelled
+    Inferencing == "final answer" ==> Completed(["✅ completed"])
 
-    completed --> [*]
-    stopped --> [*]
-    failed --> [*]
-    cancelled --> [*]
+    subgraph early["Ends early"]
+        direction LR
+        Stopped(["⏱️ stopped<br/>a limit was hit"])
+        Failed(["❌ failed<br/>an error"])
+        Cancelled(["✋ cancelled<br/>by you or the client"])
+    end
+
+    active --> early
+
+    classDef idle fill:#f1f5f9,stroke:#64748b,color:#1e293b
+    classDef working fill:#ede9fe,stroke:#7c3aed,color:#3b0764
+    classDef good fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef halt fill:#ffedd5,stroke:#ea580c,color:#7c2d12
+    classDef bad fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+
+    class Created,Cancelled idle
+    class Running,Inferencing,Executing working
+    class Completed good
+    class Stopped halt
+    class Failed bad
+    style active fill:transparent,stroke:#7c3aed,stroke-dasharray:4 3
+    style early fill:transparent,stroke:#94a3b8,stroke-dasharray:4 3
 ```
 
 Each terminal state carries a `TerminationReason`:
@@ -279,27 +239,40 @@ Each terminal state carries a `TerminationReason`:
 
 `ContextEngine.prepare()` runs before every model call. It returns the
 messages to send and how many output tokens to reserve, or raises if the
-essentials can't fit.
+essentials can't fit. The **input budget** is the smaller of the context
+window and the tokens left in the run's budget, minus the output reserve and
+a safety margin; if that is zero or less, the run stops straight away.
 
 ```mermaid
-flowchart TD
-    Start(["Full run history + tool definitions"]) --> Group["Group messages<br/>pinned: system prompt + task<br/>groups: each assistant tool call with all its results"]
-    Group -- "broken history" --> E1["InvalidConversation<br/>→ failed / invalid_conversation"]
-    Group --> Limit["Input limit = min(context window, tokens left in budget)<br/>− output reserve − safety margin"]
-    Limit -- "≤ 0" --> E2["ContextWindowExceeded<br/>→ stopped / context_window_exceeded"]
-    Limit --> Fits{"Estimated size<br/>≤ input limit?"}
-    Fits -- yes --> Send(["Send history unchanged"])
-    Fits -- no --> Pinned{"Pinned messages + tools<br/>fit on their own?"}
-    Pinned -- no --> E2
-    Pinned -- yes --> Compact["Compact tool outputs over max_tool_output_bytes<br/>full text → ArtifactStore<br/>message → artifact ID + head/tail preview"]
-    Compact --> Drop{"Fits now?"}
-    Drop -- no --> Min{"More groups than<br/>min_recent_groups?"}
-    Min -- yes --> DropOld["Drop the oldest group"] --> Drop
-    Min -- no --> E2
-    Drop -- yes --> Dropped{"Any groups dropped?"}
-    Dropped -- no --> SendTrim(["Send compacted history"])
-    Dropped -- yes --> Summary["Summarize dropped groups<br/>append to the task message as untrusted data<br/>halve the summary until it fits"]
-    Summary --> SendSum(["Send pinned + summary + recent groups"])
+flowchart TB
+    In(["📥 Run history<br/>+ tool definitions"]) --> Split["Split the history<br/>📌 always kept:<br/>system prompt, current question<br/>🗂️ can be dropped:<br/>earlier turns, this run's tool steps"]
+    Split -- "broken history" --> Bad(["❌ failed<br/>invalid_conversation"])
+    Split ==> Fits{{"Fits the input budget?"}}
+    Fits == "yes" ==> AsIs(["✅ Send it unchanged"])
+    Fits -- "no" --> Compact["✂️ Shorten big tool outputs<br/>full text kept as an artifact"]
+
+    subgraph trim["Trim until it fits"]
+        Compact --> Again{{"Fits now?"}}
+        Again -- "no" --> Drop["Drop the oldest part<br/>1️⃣ earlier turns, whole<br/>2️⃣ then this run's<br/>oldest tool steps"]
+        Drop --> Again
+    end
+
+    Again == "yes" ==> Sum["📝 Add a short summary<br/>of what was dropped<br/>to the current question"]
+    Sum ==> Trimmed(["✅ Send the<br/>trimmed history"])
+    Drop -- "nothing left to drop" --> Stop(["⏱️ stopped<br/>context_window_exceeded"])
+
+    classDef step fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    classDef check fill:#f8fafc,stroke:#0d9488,color:#0f172a
+    classDef good fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef halt fill:#ffedd5,stroke:#ea580c,color:#7c2d12
+    classDef bad fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+
+    class In,Split,Compact,Drop,Sum step
+    class Fits,Again check
+    class AsIs,Trimmed good
+    class Stop halt
+    class Bad bad
+    style trim fill:transparent,stroke:#0d9488,stroke-dasharray:4 3
 ```
 
 - **Token estimates** come from `HeuristicTokenEstimator`: about 3 bytes per
@@ -331,21 +304,32 @@ passes or ends the call with a `ToolResult` carrying an error code, which the
 model sees as the tool's answer.
 
 ```mermaid
-flowchart TD
-    Start(["ToolCall from the model"]) --> Lookup{"Tool registered?"}
-    Lookup -- no --> E1["unknown_tool"]
-    Lookup -- yes --> Perm{"Context has the<br/>tool's permission?"}
-    Perm -- no --> E2["permission_denied"]
-    Perm -- yes --> Args{"Arguments match the<br/>tool's ToolArguments model?<br/>(strict, no extra fields)"}
-    Args -- no --> E3["invalid_arguments<br/>(field names and error types only)"]
-    Args -- yes --> Run{"Handler finishes<br/>within timeout_seconds?"}
-    Run -- "timed out" --> E4["timeout"]
-    Run -- "raised" --> E5["execution_failed<br/>(details logged, not returned)"]
-    Run -- yes --> Result{"Output is valid JSON<br/>and ≤ max_result_bytes?"}
-    Result -- no --> E6["invalid_result"]
-    Result -- yes --> OK(["ToolResult success=true<br/>output + duration_ms"])
+flowchart TB
+    Call(["🤖 Tool call from the model"]) ==> Q1{{"Is the tool registered?"}}
+    Q1 == "yes" ==> Q2{{"Does the user have its permission?"}}
+    Q2 == "yes" ==> Q3{{"Do the arguments match its schema exactly?"}}
+    Q3 == "yes" ==> Q4{{"Does it finish before its timeout?"}}
+    Q4 == "yes" ==> Q5{{"Is the output valid JSON and small enough?"}}
+    Q5 == "yes" ==> OK(["✅ Success result<br/>output + duration"])
 
-    E1 & E2 & E3 & E4 & E5 & E6 --> Fail(["ToolResult success=false<br/>error code + message + duration_ms"])
+    Q1 -- "no" --> E1["unknown_tool"]
+    Q2 -- "no" --> E2["permission_denied"]
+    Q3 -- "no" --> E3["invalid_arguments<br/>names the bad fields only"]
+    Q4 -- "timed out" --> E4["timeout"]
+    Q4 -- "raised" --> E5["execution_failed<br/>details go to the log only"]
+    Q5 -- "no" --> E6["invalid_result"]
+
+    E1 & E2 & E3 & E4 & E5 & E6 --> Fail(["❌ Error result<br/>the model sees it as the tool's answer;<br/>nothing is raised"])
+
+    classDef start fill:#fce7f3,stroke:#db2777,color:#831843
+    classDef check fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef good fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef bad fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+
+    class Call start
+    class Q1,Q2,Q3,Q4,Q5 check
+    class OK good
+    class E1,E2,E3,E4,E5,E6,Fail bad
 ```
 
 Permissions are enforced twice: `ToolRegistry.definitions()` hides tools the
@@ -545,6 +529,42 @@ switch services, or add new ones, without changing the agent.
 | `searxng` (default) | Free | A SearXNG container you run (one command, below) | Open-source metasearch; queries Google, Bing, DuckDuckGo and others for you. No API key. |
 | `brave`   | Paid; monthly credit, card required | `HARNESS_WEB_SEARCH_API_KEY` | Hosted search with its own index. Check the [Brave dashboard](https://api-dashboard.search.brave.com) for current pricing. |
 | `none`    | | | Turns web search off; the model never sees the tool. |
+
+```mermaid
+flowchart LR
+    Tool["🔧 web_search tool<br/>same for every provider"]
+    Env["⚙️ .env<br/><code>HARNESS_WEB_SEARCH_PROVIDER</code>"]
+    Pick["providers.py<br/>name → backend"]
+    Proto{{"WebSearchBackend<br/><code>search(query, max_results)</code>"}}
+
+    SX["SearXNGBackend<br/>default · free"]
+    BR["BraveSearchBackend<br/>needs an API key"]
+    NEW["Your backend<br/>Tavily, …"]
+
+    SXs[("Your SearXNG<br/>container")]
+    BRs[("Brave Search API")]
+
+    Env --> Pick
+    Pick -- "builds one" --> Proto
+    Tool == "searches through" ==> Proto
+    Proto -.- SX --> SXs
+    Proto -.- BR --> BRs
+    Proto -.- NEW
+
+    classDef tool fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef cfg fill:#e0e7ff,stroke:#4f46e5,color:#312e81
+    classDef proto fill:#ffffff,stroke:#d97706,color:#78350f,stroke-width:2px
+    classDef impl fill:#fffbeb,stroke:#f59e0b,color:#78350f
+    classDef future fill:#fffbeb,stroke:#f59e0b,color:#78350f,stroke-dasharray:4 3
+    classDef ext fill:#f1f5f9,stroke:#64748b,color:#1e293b,stroke-dasharray:4 3
+
+    class Tool tool
+    class Env,Pick cfg
+    class Proto proto
+    class SX,BR impl
+    class NEW future
+    class SXs,BRs ext
+```
 
 When a provider is set, the CLI registers the tool and grants the
 `web:search` permission. A provider that needs a key fails at startup if the
