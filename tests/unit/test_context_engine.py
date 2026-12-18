@@ -377,3 +377,137 @@ def test_summary_respects_character_limit() -> None:
     assert len(summary) <= 40
 
     assert summarizer.summarize(groups, 0) == ""
+
+
+# --- multi-turn conversations -----------------------------------------------------
+
+
+def earlier_turn(number: int, size: int = 150) -> list[Message]:
+    """A finished turn: question, a tool call with its result, and an answer."""
+
+    return [
+        Message(role=Role.USER, content=f"Question {number}"),
+        *make_group(100 + number, size=size),
+        Message(role=Role.ASSISTANT, content=f"Answer {number}"),
+    ]
+
+
+def conversation(
+    *turns: list[Message], task: str = "Current question"
+) -> list[Message]:
+    return [
+        Message(role=Role.SYSTEM, content="System instructions"),
+        *[message for turn in turns for message in turn],
+        Message(role=Role.USER, content=task),
+    ]
+
+
+def test_split_conversation_finds_current_task() -> None:
+
+    from agent_harness.context.grouping import split_conversation
+
+    messages = conversation(earlier_turn(1), earlier_turn(2)) + make_group(3)
+
+    split = split_conversation(messages)
+
+    assert split.task.content == "Current question"
+    assert [turn.messages[0].content for turn in split.earlier_turns] == [
+        "Question 1",
+        "Question 2",
+    ]
+    assert len(split.groups) == 1
+    assert split.assemble(split.earlier_turns, split.groups) == messages
+
+
+def test_multi_turn_history_kept_when_it_fits(tmp_path: Path) -> None:
+
+    messages = conversation(earlier_turn(1, size=10))
+
+    result = make_engine(tmp_path).prepare(
+        messages, tools=[], requested_output_tokens=100
+    )
+
+    assert result.messages == messages
+
+
+def test_oldest_turns_dropped_whole_and_current_task_kept(tmp_path: Path) -> None:
+
+    engine = make_engine(tmp_path, context_window=800, summary_max_chars=0)
+
+    messages = conversation(earlier_turn(1), earlier_turn(2), earlier_turn(3))
+
+    result = engine.prepare(messages, tools=[], requested_output_tokens=100)
+
+    contents = [message.content for message in result.messages]
+
+    # Whole turns go, oldest first; the newest turns and the current task stay.
+    assert "Question 1" not in contents
+    assert "Answer 1" not in contents
+    assert contents[-1] == "Current question"
+    assert contents[1] == "Question 3" or contents[1] == "Question 2"
+    assert result.stats.dropped_groups >= 1
+
+    # The result is still a valid conversation (no orphaned tool results).
+    group_history(result.messages)
+
+
+def test_earlier_turns_dropped_before_current_run_groups(tmp_path: Path) -> None:
+
+    engine = make_engine(tmp_path, context_window=700, summary_max_chars=0)
+
+    messages = conversation(earlier_turn(1), earlier_turn(2)) + make_group(7)
+
+    result = engine.prepare(messages, tools=[], requested_output_tokens=100)
+
+    contents = [message.content for message in result.messages]
+
+    assert "Question 1" not in contents
+    assert "Question 2" in contents
+    assert result.messages[-1].tool_name == "read_logs"
+    assert result.messages[-1].tool_call_id == "call-7"
+
+
+def test_summary_of_dropped_turns_goes_on_current_task(tmp_path: Path) -> None:
+
+    engine = make_engine(tmp_path, context_window=700, summary_max_chars=80)
+
+    messages = conversation(earlier_turn(1), earlier_turn(2), earlier_turn(3))
+
+    result = engine.prepare(messages, tools=[], requested_output_tokens=100)
+
+    assert result.stats.summary_included
+
+    task = result.messages[-1]
+
+    assert task.role == Role.USER
+    assert task.content.startswith("Current question")
+    assert "[Earlier execution history" in task.content
+    assert messages[-1].content == "Current question"
+
+
+def test_every_earlier_turn_can_be_dropped(tmp_path: Path) -> None:
+    """Unlike the current run's groups, every earlier turn can be dropped."""
+
+    engine = make_engine(tmp_path, context_window=520, summary_max_chars=0)
+
+    messages = conversation(earlier_turn(1, size=300))
+
+    result = engine.prepare(messages, tools=[], requested_output_tokens=100)
+
+    assert [message.content for message in result.messages] == [
+        "System instructions",
+        "Current question",
+    ]
+
+
+def test_invalid_history_is_rejected(tmp_path: Path) -> None:
+
+    messages = conversation(
+        [
+            Message(role=Role.USER, content="Question 1"),
+            make_group(1)[0],
+        ]
+    )
+
+    with pytest.raises(InvalidConversation):
+        make_engine(tmp_path).prepare(messages, tools=[], requested_output_tokens=100)

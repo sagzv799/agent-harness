@@ -1,40 +1,13 @@
 import argparse
 import asyncio
+import ipaddress
 import logging
-from contextlib import AsyncExitStack
-from pathlib import Path
+import sys
 
-import httpx
-
+from agent_harness.bootstrap import open_harness
 from agent_harness.config import Settings
-from agent_harness.context.artifacts import LocalArtifactStore
-from agent_harness.context.compaction import ToolOutputCompactor
-from agent_harness.context.engine import ContextEngine
-from agent_harness.context.schemas import ContextPolicy
-from agent_harness.context.summarizer import ExtractiveSummarizer
-from agent_harness.context.tokenizer import HeuristicTokenEstimator
-from agent_harness.models.base import ModelProvider
-from agent_harness.models.ollama import OllamaProvider
-from agent_harness.runtime.agent import AgentRuntime
-from agent_harness.runtime.events import (
-    LoggingEventSink,
-)
-from agent_harness.runtime.schemas import (
-    ExecutionBudget,
-)
-from agent_harness.tools.calculator import (
-    register_calculator_tools,
-)
-from agent_harness.tools.executor import ToolExecutor
-from agent_harness.tools.inventory import (
-    register_inventory_tools,
-)
-from agent_harness.tools.registry import ToolRegistry
-from agent_harness.tools.web_search import (
-    WEB_SEARCH_PERMISSION,
-    create_backend,
-    register_web_search_tools,
-)
+from agent_harness.runtime.events import LoggingEventSink
+from agent_harness.runtime.schemas import ExecutionBudget
 
 logger = logging.getLogger(__name__)
 
@@ -50,103 +23,11 @@ async def run(
 
     settings = Settings()
 
-    artifact_store = LocalArtifactStore(root=Path(settings.artifact_root))
-
-    context_policy = ContextPolicy(
-        context_window=settings.context_window,
-        reserved_output_tokens=(settings.context_output_reserve),
-        safety_margin_tokens=(settings.context_safety_margin),
-        max_tool_output_bytes=(settings.max_tool_output_bytes),
-        min_recent_groups=1,
-        summary_max_chars=2000,
-    )
-
-    context_engine = ContextEngine(
-        policy=context_policy,
-        estimator=HeuristicTokenEstimator(),
-        compactor=ToolOutputCompactor(
-            store=artifact_store,
-            max_output_bytes=(context_policy.max_tool_output_bytes),
-        ),
-        summarizer=ExtractiveSummarizer(),
-    )
-
-    registry = ToolRegistry()
-
-    register_calculator_tools(registry)
-    register_inventory_tools(registry)
-
-    permissions = {"inventory:read"}
-
-    executor = ToolExecutor(registry)
-
-    timeout = httpx.Timeout(
-        connect=settings.connect_timeout,
-        read=settings.read_timeout,
-        write=settings.write_timeout,
-        pool=settings.pool_timeout,
-    )
-
-    limits = httpx.Limits(
-        max_connections=settings.max_connections,
-        max_keepalive_connections=min(
-            10,
-            settings.max_connections,
-        ),
-    )
-
-    async with AsyncExitStack() as stack:
-        client = await stack.enter_async_context(
-            httpx.AsyncClient(
-                base_url=settings.ollama_base_url,
-                timeout=timeout,
-                limits=limits,
-            )
-        )
-
-        if settings.web_search_enabled:
-            search_options = settings.web_search_options()
-
-            search_client = await stack.enter_async_context(
-                httpx.AsyncClient(timeout=settings.web_search_timeout)
-            )
-
-            register_web_search_tools(
-                registry,
-                create_backend(
-                    settings.web_search_provider,
-                    search_client,
-                    search_options,
-                ),
-                config=search_options.config,
-                timeout_seconds=settings.web_search_timeout,
-            )
-
-            permissions.add(WEB_SEARCH_PERMISSION)
-
-            logger.info("Web search enabled: %s", settings.web_search_provider)
-
-        else:
-            logger.info("Web search disabled: HARNESS_WEB_SEARCH_PROVIDER=none")
-
-        provider: ModelProvider = OllamaProvider(
-            client=client,
-            model=settings.model_name,
-            think=think,
-            context_window=settings.context_window,
-        )
-
-        runtime = AgentRuntime(
-            provider=provider,
-            registry=registry,
-            executor=executor,
+    async with open_harness(settings) as harness:
+        runtime = harness.runtime(
             event_sink=LoggingEventSink(),
-            context_engine=context_engine,
-            max_output_tokens_per_inference=(
-                max_output_tokens
-                if max_output_tokens is not None
-                else settings.max_output_tokens
-            ),
+            think=think,
+            max_output_tokens=max_output_tokens,
         )
 
         budget = ExecutionBudget(
@@ -161,7 +42,7 @@ async def run(
         result = await runtime.run(
             task=task,
             user_id="local-developer",
-            permissions=frozenset(permissions),
+            permissions=harness.permissions,
             budget=budget,
         )
 
@@ -170,12 +51,81 @@ async def run(
         print(result.model_dump_json(indent=2))
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def serve(argv: list[str]) -> None:
+    """Run the local web UI (agent-harness serve)."""
+
+    import uvicorn
+
+    from agent_harness.server.app import LOCAL_HOSTS, create_app
+
+    parser = argparse.ArgumentParser(
+        prog="agent-harness serve",
+        description="Run the local chat UI in your browser",
+    )
+
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--max-iterations", type=int, default=10)
+    parser.add_argument("--max-tokens", type=int, default=40_000)
+    parser.add_argument("--max-seconds", type=float, default=300.0)
+
+    args = parser.parse_args(argv)
+
+    settings = Settings()
+
+    budget = ExecutionBudget(
+        max_iterations=args.max_iterations,
+        max_tool_calls=20,
+        max_total_tokens=args.max_tokens,
+        max_duration_seconds=args.max_seconds,
+        max_repeated_tool_calls=3,
+        max_consecutive_tool_failures=3,
+    )
+
+    allowed_hosts: tuple[str, ...] = LOCAL_HOSTS
+
+    if not _is_loopback(args.host):
+        allowed_hosts = (*LOCAL_HOSTS, args.host)
+
+        logger.warning(
+            "Serving on %s: the UI has no login, so anyone who can reach this "
+            "address can use the agent and its tools",
+            args.host,
+        )
+
+    app = create_app(
+        lambda: open_harness(settings),
+        budget=budget,
+        allowed_hosts=allowed_hosts,
+    )
+
+    shown_host = "localhost" if _is_loopback(args.host) else args.host
+
+    print(f"agent-harness UI: http://{shown_host}:{args.port}")
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+
+
 def main() -> None:
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(message)s",
     )
+
+    if len(sys.argv) > 1 and sys.argv[1] == "serve":
+        serve(sys.argv[2:])
+        return
 
     parser = argparse.ArgumentParser(description="Autonomous agent harness")
 
