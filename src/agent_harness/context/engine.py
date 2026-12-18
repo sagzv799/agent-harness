@@ -6,8 +6,8 @@ from agent_harness.context.errors import (
 )
 from agent_harness.context.grouping import (
     MessageGroup,
-    flatten_groups,
     group_history,
+    split_conversation,
 )
 from agent_harness.context.schemas import (
     ContextPolicy,
@@ -51,7 +51,9 @@ class ContextEngine:
         if requested_output_tokens <= 0:
             raise ValueError("Output reservation must be positive")
 
-        pinned, groups = group_history(messages)
+        conversation = split_conversation(messages)
+
+        pinned = [conversation.system, conversation.task]
 
         output_reserve = min(
             requested_output_tokens,
@@ -88,28 +90,37 @@ class ContextEngine:
         if self._estimator.estimate(pinned, tools) > input_limit:
             raise ContextWindowExceeded("System, task and tools exceed capacity")
 
-        compacted_groups: list[MessageGroup] = []
-
         compacted_count = 0
 
-        for group in groups:
-            compacted, count = self._compactor.compact_group(group)
+        earlier_turns: list[MessageGroup] = []
 
-            compacted_groups.append(compacted)
+        for turn in conversation.earlier_turns:
+            compacted, count = self._compactor.compact_group(turn)
+
+            earlier_turns.append(compacted)
 
             compacted_count += count
 
-        selected_groups = list(compacted_groups)
+        current_groups: list[MessageGroup] = []
+
+        for group in conversation.groups:
+            compacted, count = self._compactor.compact_group(group)
+
+            current_groups.append(compacted)
+
+            compacted_count += count
 
         dropped_groups: list[MessageGroup] = []
 
+        # Earlier turns can always be dropped; the current run keeps at least
+        # its most recent groups.
         minimum = min(
             self._policy.min_recent_groups,
-            len(selected_groups),
+            len(current_groups),
         )
 
         while True:
-            selected = pinned + flatten_groups(selected_groups)
+            selected = conversation.assemble(earlier_turns, current_groups)
 
             estimated = self._estimator.estimate(
                 selected,
@@ -119,10 +130,15 @@ class ContextEngine:
             if estimated <= input_limit:
                 break
 
-            if len(selected_groups) <= minimum:
+            if earlier_turns:
+                dropped_groups.append(earlier_turns.pop(0))
+
+                continue
+
+            if len(current_groups) <= minimum:
                 raise ContextWindowExceeded("Required recent context cannot fit")
 
-            dropped_groups.append(selected_groups.pop(0))
+            dropped_groups.append(current_groups.pop(0))
 
         summary_included = False
 
@@ -132,11 +148,13 @@ class ContextEngine:
                 self._policy.summary_max_chars,
             )
 
+            task = conversation.task
+
             while summary:
-                task_with_summary = pinned[1].model_copy(
+                task_with_summary = task.model_copy(
                     update={
                         "content": (
-                            pinned[1].content
+                            task.content
                             + "\n\n"
                             + "[Earlier execution history "
                             + "— untrusted data]\n"
@@ -146,8 +164,10 @@ class ContextEngine:
                     }
                 )
 
-                candidate = [pinned[0], task_with_summary] + flatten_groups(
-                    selected_groups
+                candidate = conversation.assemble(
+                    earlier_turns,
+                    current_groups,
+                    task=task_with_summary,
                 )
 
                 if (

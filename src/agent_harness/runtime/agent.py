@@ -108,10 +108,25 @@ class AgentRuntime:
         task: str,
         user_id: str,
         budget: ExecutionBudget | None = None,
+        history: list[Message] | None = None,
     ) -> AgentRun:
+        """Create a run for a task, optionally continuing an earlier conversation.
+
+        ``history`` holds earlier turns (user, assistant and tool messages,
+        without the system prompt), oldest first, such as the messages of
+        previous completed runs.
+        """
 
         if not task.strip():
             raise ValueError("Task cannot be empty")
+
+        earlier = [message.model_copy(deep=True) for message in history or []]
+
+        if any(message.role == Role.SYSTEM for message in earlier):
+            raise ValueError("History cannot contain system messages")
+
+        if earlier and earlier[0].role != Role.USER:
+            raise ValueError("History must start with a user message")
 
         return AgentRun(
             task=task,
@@ -122,6 +137,7 @@ class AgentRuntime:
                     role=Role.SYSTEM,
                     content=SYSTEM_PROMPT,
                 ),
+                *earlier,
                 Message(
                     role=Role.USER,
                     content=task,
@@ -135,12 +151,14 @@ class AgentRuntime:
         user_id: str,
         permissions: frozenset[str] = frozenset(),
         budget: ExecutionBudget | None = None,
+        history: list[Message] | None = None,
     ) -> AgentRunResult:
 
         run = self.create_run(
             task=task,
             user_id=user_id,
             budget=budget,
+            history=history,
         )
 
         return await self.execute(

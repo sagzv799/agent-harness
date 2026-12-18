@@ -23,6 +23,8 @@ inventory lookup, and web search with pluggable providers).
 - **Execution events.** Each state change, context preparation, model call
   and tool call is published as a structured, sequenced event to a pluggable
   sink.
+- **Local web UI.** `agent-harness serve` opens a chat page that streams each
+  step live and remembers earlier turns for follow-up questions.
 - **Pluggable model providers.** The runtime depends on a `ModelProvider`
   protocol, not on Ollama. Providers are passed in through the constructor
   (dependency injection), so you can swap backends or use a fake in tests.
@@ -40,11 +42,20 @@ inventory lookup, and web search with pluggable providers).
 
 ```mermaid
 flowchart TB
-    CLI["CLI / composition root<br/><code>main.py</code><br/>builds and injects every dependency"]
+    Browser(["Browser<br/>chat page"])
+    Entry["Entry point<br/><code>main.py</code><br/>agent-harness &quot;task&quot; · agent-harness serve"]
+    Boot["Composition root<br/><code>bootstrap.py</code><br/>open_harness() → Harness<br/>builds and injects every dependency"]
     Settings["Settings<br/><code>config.py</code><br/>HARNESS_* env / .env"]
 
+    subgraph Server["server/ (web UI)"]
+        App["FastAPI app<br/><code>app.py</code><br/>chat API · host and origin checks"]
+        Conv["ConversationStore<br/><code>conversations.py</code><br/>history of completed turns"]
+        QSink["QueueEventSink<br/><code>streaming.py</code><br/>run events → server-sent events"]
+        Page["Chat page<br/><code>static/</code>"]
+    end
+
     subgraph Runtime["runtime/"]
-        AgentRuntime["AgentRuntime<br/><code>agent.py</code><br/>model ⇄ tools loop"]
+        AgentRuntime["AgentRuntime<br/><code>agent.py</code><br/>model ⇄ tools loop, optional history"]
         Budget["BudgetController<br/><code>budgets.py</code><br/>iterations · tool calls · tokens · time · repeats · failures"]
         RunSchemas["Run schemas<br/><code>schemas.py</code><br/>AgentRun · AgentState · ExecutionBudget · AgentRunResult"]
         Publisher["RunEventPublisher<br/><code>events.py</code><br/>sequenced ExecutionEvents"]
@@ -53,7 +64,7 @@ flowchart TB
 
     subgraph Context["context/"]
         Engine["ContextEngine<br/><code>engine.py</code><br/>fits each request into the context window"]
-        Grouping["Message grouping<br/><code>grouping.py</code><br/>pins system + task, keeps tool calls with their results"]
+        Grouping["Message grouping<br/><code>grouping.py</code><br/>pins system + current question, earlier turns dropped first"]
         Estimator{{"TokenEstimator protocol<br/><code>tokenizer.py</code><br/>HeuristicTokenEstimator"}}
         Compactor["ToolOutputCompactor<br/><code>compaction.py</code><br/>large tool output → preview + artifact ID"]
         Store{{"ArtifactStore protocol<br/><code>artifacts.py</code><br/>LocalArtifactStore (.artifacts/)"}}
@@ -84,27 +95,36 @@ flowchart TB
     end
 
     HTTP["httpx.AsyncClient<br/>timeouts + connection pool"]
-    Server[("Ollama server<br/>/api/chat")]
+    OllamaServer[("Ollama server<br/>/api/chat")]
 
-    CLI --> Settings
-    CLI -- "registers tools" --> Registry
+    Entry -- "CLI run: one task,<br/>LoggingEventSink" --> Boot
+    Entry -- "serve (127.0.0.1:8000)" --> App
+    Browser -- "messages (POST)" --> App
+    App -- "live events (SSE) + result" --> Browser
+    App -- "serves" --> Page
+    App -- "opens on startup" --> Boot
+    App -- "history in / completed turn out" --> Conv
+    App -- "harness.runtime(sink) per message,<br/>run with history" --> AgentRuntime
+    QSink -. implements .-> Sink
+
+    Boot --> Settings
+    Boot -- "registers tools" --> Registry
     Calc -. "register_calculator_tools" .-> Registry
     Inv -. "register_inventory_tools" .-> Registry
     Search -. "register_web_search_tools<br/>(unless provider is none)" .-> Registry
-    CLI -- "create_backend(provider)<br/>own httpx client" --> Providers
+    Boot -- "create_backend(provider)<br/>own httpx client" --> Providers
     Providers -- "builds" --> SearchBackend
-    CLI -- "injects backend" --> Search
+    Boot -- "injects backend" --> Search
     Search -- "searches via" --> SearchBackend
     SearXNGB -. implements .-> SearchBackend
     BraveB -. implements .-> SearchBackend
     SearXNGB --> SearXNG
     BraveB --> Brave
-    CLI -- "injects registry" --> Executor
-    CLI -- "creates & injects" --> HTTP
-    CLI -- "creates & injects" --> Ollama
-    CLI -- "injects provider, registry,<br/>executor, event sink,<br/>context engine" --> AgentRuntime
-    CLI -- "ExecutionBudget from flags" --> AgentRuntime
-    CLI -- "ContextPolicy from settings,<br/>estimator, compactor, summarizer" --> Engine
+    Boot -- "injects registry" --> Executor
+    Boot -- "creates & injects" --> HTTP
+    Boot -- "creates & injects" --> Ollama
+    Boot -- "injects provider, registry,<br/>executor, event sink,<br/>context engine" --> AgentRuntime
+    Boot -- "ContextPolicy from settings,<br/>estimator, compactor, summarizer" --> Engine
 
     AgentRuntime -- "prepare() before<br/>each model call" --> Engine
     Engine --> Grouping
@@ -123,18 +143,25 @@ flowchart TB
     Ollama -. implements .-> Protocol
     Fake -. implements .-> Protocol
     Future -. implements .-> Protocol
-    Ollama --> HTTP --> Server
+    Ollama --> HTTP --> OllamaServer
     Ollama -- "raises" --> Errors
 ```
 
-`main.py` is the only place that creates objects. It loads `Settings`,
-builds a `ContextEngine` from a `ContextPolicy` (window size, output reserve,
-safety margin, tool-output limit) with a `LocalArtifactStore`, registers the
-calculator and inventory tools in a `ToolRegistry`, wraps that registry in a
-`ToolExecutor`, builds an `httpx.AsyncClient` and an `OllamaProvider`, and
-injects all of them, plus a `LoggingEventSink`, into `AgentRuntime`. It then runs the task with an `ExecutionBudget` built from
-the CLI flags. Nothing below `main.py` constructs its own dependencies, so any
-piece can be replaced in tests or in another entry point.
+`bootstrap.py` is the only place that creates the harness's objects, and both
+entry points use it. `open_harness()` loads `Settings`, builds a
+`ContextEngine` from a `ContextPolicy` (window size, output reserve, safety
+margin, tool-output limit) with a `LocalArtifactStore`, registers the tools in
+a `ToolRegistry`, wraps that registry in a `ToolExecutor`, and opens the HTTP
+clients for Ollama and web search. The resulting `Harness` hands out an
+`AgentRuntime` per run with `harness.runtime(event_sink)`, each with its own
+event sink but sharing everything else. Nothing below it constructs its own
+dependencies, so any piece can be replaced in tests or in another entry point.
+
+- **CLI** (`agent-harness "task"`): one runtime with a `LoggingEventSink`,
+  one run with an `ExecutionBudget` built from the CLI flags.
+- **Web UI** (`agent-harness serve`): one runtime per chat message with a
+  `QueueEventSink` that streams the run's events to the browser, plus the
+  conversation's earlier turns as history. See [Web UI](#web-ui).
 
 `AgentRuntime` creates a `BudgetController` and a `RunEventPublisher` for
 each run; these are internal to a run rather than injected. The context
@@ -282,6 +309,11 @@ flowchart TD
 - **Groups stay whole.** An assistant message that requests tools is always
   kept or dropped together with all of its tool results, so the model never
   sees a call without its answer, or the reverse.
+- **Conversations.** When a run continues earlier turns (the web UI), the
+  pinned task is the *current* question, the last user message. Each earlier
+  turn (a question with everything that followed it) is one group, and earlier
+  turns are dropped whole, oldest first, before any of the current run's
+  groups. Unlike the current run's groups, every earlier turn can be dropped.
 - **Compacted outputs** are stored by SHA-256 in `LocalArtifactStore`
   (`.artifacts/` by default, git-ignored). The model sees a JSON stub with
   `compacted`, `artifact_id`, `original_size_bytes`, `head` and `tail`.
@@ -373,6 +405,64 @@ lower. Reasoning models such as `qwen3:4b` spend part of that on thinking
 before they answer, so with a much smaller limit they can run out mid-answer
 and the run fails as `invalid_model_response` (`output_truncated`). Context window settings are in
 [Configuration](#configuration).
+
+## Web UI
+
+A local chat page for the harness: send messages, watch each step as it
+happens, and ask follow-up questions.
+
+```bash
+uv run agent-harness serve
+```
+
+Then open http://localhost:8000.
+
+- **Live steps.** Each model call and tool call appears as it starts and
+  finishes, with timings. Failed tool calls show in red with their error code.
+- **Details on demand.** When a turn finishes, its tool calls (with
+  arguments), tool results and the model's reasoning are listed as expandable
+  steps, followed by the answer and its token usage and duration.
+- **Follow-up questions.** Each conversation remembers its completed turns,
+  so "now divide that by…" works. A turn that fails or is stopped isn't
+  remembered. The model's reasoning isn't sent back on later turns, and the
+  context engine drops the oldest turns when a conversation outgrows the
+  context window. Conversations live in memory until the server restarts;
+  **New chat** starts over.
+- **Think** asks the model to reason before answering (slower). **Stop**
+  cancels the run on the server too, so the model stops working.
+
+| Option             | Default     | Description                                      |
+| ------------------ | ----------- | ------------------------------------------------ |
+| `--host`           | `127.0.0.1` | Address to listen on                             |
+| `--port`           | `8000`      | Port to listen on                                |
+| `--max-iterations` | `10`        | Maximum model calls per message                  |
+| `--max-tokens`     | `40000`     | Maximum input + output tokens per message (earlier turns count as input) |
+| `--max-seconds`    | `300`       | Wall-clock limit per message                     |
+
+Model, context and web search settings come from `.env`, as for the CLI.
+
+**Security.** The UI has no login. It listens on `127.0.0.1` by default, so
+only this computer can reach it, and it rejects requests addressed to other
+host names and POSTs from other websites, so a page open in your browser
+can't drive the agent. Model output and search results are shown as plain
+text (only `**bold**` and links are formatted), and a strict Content Security
+Policy blocks scripts from anywhere but the server. Passing a non-local
+`--host` lets anyone who can reach that address use the agent and its tools;
+the server logs a warning when you do.
+
+### Web UI API
+
+The page uses a small JSON API, which other clients can use too:
+
+| Method and path                               | Does |
+| --------------------------------------------- | ---- |
+| `GET /api/info`                               | Model name, offered tools and the per-message budget |
+| `POST /api/conversations`                     | Start a conversation; returns `{id}` |
+| `POST /api/conversations/{id}/messages`       | Body `{message, think}`. Streams server-sent events: one `event` per `ExecutionEvent`, then a `result` with the `AgentRunResult`, the run's `steps` and whether the turn was `remembered` (or an `error`) |
+| `DELETE /api/conversations/{id}`              | Forget a conversation |
+
+A conversation answers one message at a time; a second message sent while
+one is running gets HTTP 409.
 
 ## Configuration
 
@@ -554,7 +644,7 @@ PROVIDERS = {"searxng": _searxng, "brave": _brave, "tavily": _tavily}
 
 3. Set `HARNESS_WEB_SEARCH_PROVIDER=tavily` in `.env`.
 
-The tool, runtime, settings and `main.py` don't change. In your own code or
+The tool, runtime, settings and `bootstrap.py` don't change. In your own code or
 tests you can also skip the registry and pass any object with that `search()`
 method straight to `register_web_search_tools(registry, backend)`.
 
@@ -591,8 +681,9 @@ def register_weather_tools(registry: ToolRegistry) -> None:
     )
 ```
 
-4. Call your `register_*_tools(registry)` in `main.py`, and grant the
-   permission in the `permissions` passed to `run()` if the tool needs one.
+4. Call your `register_*_tools(registry)` in `open_harness()` in
+   `bootstrap.py`, and add the tool's permission, if it needs one, to the
+   `permissions` set there. The CLI and the web UI both pick it up.
 
 ## Model providers and dependency injection
 
@@ -650,7 +741,7 @@ class you can replace.
    and give every `ToolCall` a unique `id`.
 4. Map failures to the errors in `models/errors.py`; the runtime turns any of
    them into a `failed` run with reason `model_error`.
-5. Construct it in `main.py` (or your own composition root) and inject it.
+5. Construct it in `Harness.runtime()` in `bootstrap.py` (or your own composition root) and inject it.
 
 ### Testing with a fake provider
 
@@ -704,8 +795,14 @@ in the [pipeline diagram](#tool-execution-pipeline).
 
 ```
 src/agent_harness/
-├── main.py              # CLI entry point and composition root (wires dependencies)
+├── main.py              # CLI entry point: agent-harness "task" and agent-harness serve
+├── bootstrap.py         # Composition root: open_harness() builds and wires every dependency
 ├── config.py            # Settings loaded from HARNESS_* env vars / .env
+├── server/
+│   ├── app.py           # FastAPI app: chat API, host and origin checks, security headers
+│   ├── conversations.py # In-memory conversations (history of completed turns)
+│   ├── streaming.py     # QueueEventSink and run events → server-sent events
+│   └── static/          # Chat page: index.html, app.js, styles.css (no build step)
 ├── runtime/
 │   ├── agent.py         # AgentRuntime: the model ⇄ tools loop
 │   ├── budgets.py       # BudgetController and BudgetExceeded

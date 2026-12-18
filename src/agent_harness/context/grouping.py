@@ -93,3 +93,76 @@ def flatten_groups(
 ) -> list[Message]:
 
     return [message for group in groups for message in group.messages]
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """A run's messages, split for context selection.
+
+    ``earlier_turns`` are previous turns of a multi-turn conversation, each a
+    user message with every assistant and tool message that followed it. They
+    are dropped whole, oldest first. ``task`` is the current user message,
+    which is always kept, and ``groups`` are the current run's messages after
+    it, grouped as in group_history().
+    """
+
+    system: Message
+    earlier_turns: list[MessageGroup]
+    task: Message
+    groups: list[MessageGroup]
+
+    def assemble(
+        self,
+        earlier_turns: list[MessageGroup],
+        groups: list[MessageGroup],
+        task: Message | None = None,
+    ) -> list[Message]:
+        """Rebuild an ordered message list from a selection of turns and groups."""
+
+        return [
+            self.system,
+            *flatten_groups(earlier_turns),
+            task if task is not None else self.task,
+            *flatten_groups(groups),
+        ]
+
+
+def split_conversation(
+    messages: list[Message],
+) -> Conversation:
+    """Validate a run's messages and split them into turns.
+
+    The current task is the last user message: within a run, only assistant
+    and tool messages are added after it.
+    """
+
+    pinned, groups = group_history(messages)
+
+    task_index = max(
+        index for index, message in enumerate(messages) if message.role == Role.USER
+    )
+
+    if task_index == 1:
+        return Conversation(
+            system=pinned[0],
+            earlier_turns=[],
+            task=pinned[1],
+            groups=groups,
+        )
+
+    turns: list[list[Message]] = []
+
+    for message in messages[1:task_index]:
+        if message.role == Role.USER:
+            turns.append([message])
+        else:
+            turns[-1].append(message)
+
+    _, current_groups = group_history([messages[0], *messages[task_index:]])
+
+    return Conversation(
+        system=messages[0],
+        earlier_turns=[MessageGroup(tuple(turn)) for turn in turns],
+        task=messages[task_index],
+        groups=current_groups,
+    )
