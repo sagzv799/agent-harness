@@ -116,13 +116,9 @@ until the model answers without asking for tools, or something stops it.
 ```mermaid
 sequenceDiagram
     autonumber
-    actor You as 🙋 You
-    box rgba(2,132,199,0.12) Start
-        participant Entry as CLI or web UI
-    end
+    participant Entry as 🙋 CLI or web UI
     box rgba(124,58,237,0.12) Agent runtime
         participant RT as AgentRuntime
-        participant Budget as Budgets
     end
     box rgba(13,148,136,0.12) Context
         participant Ctx as ContextEngine
@@ -134,36 +130,33 @@ sequenceDiagram
         participant Exec as ToolExecutor
     end
 
-    You->>Entry: a task (the web UI adds earlier turns)
-    Entry->>+RT: run(task, permissions, budget, history)
-    Note over RT,Exec: Every step also emits an event: logged by the CLI, shown live in the web UI
+    Entry->>+RT: run(task, budget, history)
+    Note over RT,Exec: Each step also emits an event
 
-    loop until the model answers, or a limit stops the run
+    loop until there is an answer, or a limit stops the run
         rect rgba(13,148,136,0.10)
-            RT->>Budget: enough time, calls and tokens left?
-            RT->>+Ctx: prepare(history, tools)
-            Ctx-->>-RT: the messages that fit the context window
+            Note over RT: ⏱️ check time, calls, tokens
+            RT->>+Ctx: prepare(history)
+            Ctx-->>-RT: messages that fit
         end
         rect rgba(219,39,119,0.10)
-            RT->>+Model: generate(messages, tool definitions)
+            RT->>+Model: generate(messages, tools)
             Model-->>-RT: reply + token usage
         end
-        break ✅ the reply is a final answer
-            RT-->>Entry: completed, with the answer
+        break ✅ reply is a final answer
+            RT-->>Entry: completed
         end
         rect rgba(217,119,6,0.10)
-            RT->>Budget: tool-call cap and repeat check
-            loop 🔧 each tool call in the reply
+            Note over RT: ⏱️ check tool-call limits
+            loop 🔧 each tool call
                 RT->>+Exec: execute(call)
-                Exec-->>-RT: ToolResult: output or error
+                Exec-->>-RT: result or error
             end
-            Note over RT,Exec: Results join the history, and the loop asks the model again
-            RT->>Budget: too many failures in a row?
+            Note over RT,Exec: Results join the history, then the model is asked again
         end
     end
 
-    RT-->>-Entry: AgentRunResult: state, reason, answer, usage
-    Entry-->>You: the answer, plus every step taken
+    RT-->>-Entry: AgentRunResult
 ```
 
 The run keeps the full history; only the copy sent to the model is trimmed,
@@ -184,26 +177,19 @@ straight from `created` to `failed` or `cancelled` if something goes wrong
 before it starts.
 
 ```mermaid
-flowchart LR
+flowchart TB
     Created(["created"]) -- "run starts" --> Running
 
     subgraph active["Working: the agent loop"]
-        direction TB
         Running["running"] -- "limits OK" --> Inferencing["inferencing<br/>asking the model"]
         Inferencing -- "model asked<br/>for tools" --> Executing["executing_tools"]
         Executing -- "results added" --> Running
     end
 
     Inferencing == "final answer" ==> Completed(["✅ completed"])
-
-    subgraph early["Ends early"]
-        direction LR
-        Stopped(["⏱️ stopped<br/>a limit was hit"])
-        Failed(["❌ failed<br/>an error"])
-        Cancelled(["✋ cancelled<br/>by you or the client"])
-    end
-
-    active --> early
+    active -- "ends early" --> Stopped(["⏱️ stopped<br/>a limit was hit"])
+    active -- "ends early" --> Failed(["❌ failed<br/>an error"])
+    active -- "ends early" --> Cancelled(["✋ cancelled"])
 
     classDef idle fill:#f1f5f9,stroke:#64748b,color:#1e293b
     classDef working fill:#ede9fe,stroke:#7c3aed,color:#3b0764
@@ -217,7 +203,6 @@ flowchart LR
     class Stopped halt
     class Failed bad
     style active fill:transparent,stroke:#7c3aed,stroke-dasharray:4 3
-    style early fill:transparent,stroke:#94a3b8,stroke-dasharray:4 3
 ```
 
 Each terminal state carries a `TerminationReason`:
@@ -531,25 +516,20 @@ switch services, or add new ones, without changing the agent.
 | `none`    | | | Turns web search off; the model never sees the tool. |
 
 ```mermaid
-flowchart LR
+flowchart TB
+    Env["⚙️ .env<br/><code>HARNESS_WEB_SEARCH_PROVIDER</code>"] --> Pick["providers.py<br/>picks the backend by name"]
     Tool["🔧 web_search tool<br/>same for every provider"]
-    Env["⚙️ .env<br/><code>HARNESS_WEB_SEARCH_PROVIDER</code>"]
-    Pick["providers.py<br/>name → backend"]
     Proto{{"WebSearchBackend<br/><code>search(query, max_results)</code>"}}
 
-    SX["SearXNGBackend<br/>default · free"]
-    BR["BraveSearchBackend<br/>needs an API key"]
-    NEW["Your backend<br/>Tavily, …"]
-
-    SXs[("Your SearXNG<br/>container")]
-    BRs[("Brave Search API")]
-
-    Env --> Pick
     Pick -- "builds one" --> Proto
     Tool == "searches through" ==> Proto
-    Proto -.- SX --> SXs
-    Proto -.- BR --> BRs
-    Proto -.- NEW
+
+    Proto -.- SX["SearXNGBackend<br/>default · free"]
+    Proto -.- BR["BraveSearchBackend<br/>needs an API key"]
+    Proto -.- NEW["Your backend<br/>Tavily, …"]
+
+    SX --> SXs[("Your SearXNG<br/>container")]
+    BR --> BRs[("Brave<br/>Search API")]
 
     classDef tool fill:#fef3c7,stroke:#d97706,color:#78350f
     classDef cfg fill:#e0e7ff,stroke:#4f46e5,color:#312e81
